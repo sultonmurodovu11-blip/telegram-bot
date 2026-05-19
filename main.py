@@ -67,7 +67,7 @@ PyMongoError = Exception
 
 # ===================== SUBSCRIPTION CACHE =====================
 _subscription_cache: dict[int, tuple[float, bool, list]] = {}
-SUBSCRIPTION_CACHE_TTL = 180  # 3 daqiqa
+SUBSCRIPTION_CACHE_TTL = 15  # 3 daqiqa
 
 
 def ensure_telegram_imports():
