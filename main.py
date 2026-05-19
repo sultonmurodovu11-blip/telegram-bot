@@ -2949,6 +2949,7 @@ async def handle_check_subscription_callback(update, context):
     user_id = update.effective_user.id
 
     invalidate_subscription_cache(user_id)
+    await asyncio.sleep(1)
 
     is_subscribed, not_subscribed = await check_user_subscribed(context.bot, user_id)
     if is_subscribed:
@@ -2960,11 +2961,15 @@ async def handle_check_subscription_callback(update, context):
         )
     else:
         try:
-            await query.message.edit_reply_markup(reply_markup=get_subscribe_keyboard(not_subscribed))
+            await query.message.edit_reply_markup(
+                reply_markup=get_subscribe_keyboard(not_subscribed)
+            )
         except Exception:
             pass
-        await query.answer("⚠️ Siz hali barcha kanallarga obuna bo'lmadingiz!", show_alert=True)
-
+        await query.answer(
+            "⚠️ Siz hali barcha kanallarga obuna bo'lmadingiz!",
+            show_alert=True
+        )
 
 async def handle_channel_join_update(update, context):
     if update.chat_member is None:
