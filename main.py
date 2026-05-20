@@ -1,3 +1,4 @@
+cat > /mnt/user-data/outputs/bot.py << 'ENDOFFILE'
 from __future__ import annotations
 
 import asyncio
@@ -67,7 +68,7 @@ PyMongoError = Exception
 
 # ===================== SUBSCRIPTION CACHE =====================
 _subscription_cache: dict[int, tuple[float, bool, list]] = {}
-SUBSCRIPTION_CACHE_TTL = 15  # 3 daqiqa
+SUBSCRIPTION_CACHE_TTL = 15
 
 
 def ensure_telegram_imports():
@@ -376,25 +377,14 @@ def get_last_and_next_movie_code():
 # ===================== BULK UPLOAD DB FUNKSIYALARI =====================
 
 def get_next_folder_code() -> str:
-    """Oxirgi koddan keyingi raqamli kodni qaytaradi (jild kodi uchun)."""
     _, next_code = get_last_and_next_movie_code()
     return next_code
 
 
 def save_bulk_movies_and_folder(file_entries: list, folder_name: str) -> str:
-    """
-    file_entries = [
-        {"file_id": ..., "file_type": "video"|"document",
-         "nom": ..., "sifat": ..., "til": ..., "vaqt": ...},
-        ...
-    ]
-    Har bir entry uchun yangi kod olinadi, movie saqlanadi,
-    so'ng barchasi folder_name li jildga qo'shiladi.
-    Jild kodi (foydalanuvchiga beriladigan) — BIRINCHI entry ning kodi.
-    """
     codes = []
     for entry in file_entries:
-        _, code = get_last_and_next_movie_code()   # har safar fresh
+        _, code = get_last_and_next_movie_code()
         save_movie(code, {
             "type":    entry["file_type"],
             "file_id": entry["file_id"],
@@ -406,10 +396,8 @@ def save_bulk_movies_and_folder(file_entries: list, folder_name: str) -> str:
         codes.append(code)
 
     add_movies_to_folder(folder_name, codes)
-    return codes[0]          # jild kodi = birinchi qism kodi
+    return codes[0]
 
-
-# ======================================================================
 
 def get_movie(code):
     doc = run_db(lambda col: col.find_one({"code": code}))
@@ -682,7 +670,10 @@ async def check_user_subscribed(bot, user_id: int):
     tasks = [_check_single_channel(bot, user_id, ch) for ch in channels]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for ch, result in zip(channels, results):
-        if isinstance(result, bool) and not result:
+        if isinstance(result, Exception):
+            logger.warning(f"Kanal yig'ishda kutilmagan xato: {result}")
+            not_subscribed.append(ch)
+        elif result is False:
             not_subscribed.append(ch)
     is_ok = len(not_subscribed) == 0
     _subscription_cache[user_id] = (now, is_ok, not_subscribed)
@@ -693,7 +684,19 @@ async def _check_single_channel(bot, user_id: int, ch: dict):
     try:
         member = await bot.get_chat_member(chat_id=ch["channel_id"], user_id=user_id)
         return member.status not in ("left", "kicked", "banned")
-    except Exception:
+    except Exception as e:
+        err_str = str(e).lower()
+        if any(k in err_str for k in [
+            "member list is inaccessible",
+            "chat not found",
+            "bot is not a member",
+            "not enough rights",
+            "forbidden",
+            "kicked",
+            "bot was kicked",
+        ]):
+            return False
+        logger.warning(f"Kanal tekshirishda xato (channel_id={ch.get('channel_id')}): {e}")
         return True
 
 
@@ -1011,9 +1014,7 @@ BC_GET_TEXT, BC_GET_MEDIA, BC_ASK_BUTTON, BC_GET_URL, BC_GET_BTN_NAME, BC_CONFIR
 ADDCH_GET_TITLE = 22
 SEARCH_INPUT = 23
 IXTIYORIY_LINK, IXTIYORIY_NOM, IXTIYORIY_RASM = range(24, 27)
-# ===== POLL STATE RAQAMLARI =====
 BC_POLL_QUESTION, BC_POLL_OPTIONS, BC_POLL_CONFIRM = range(27, 30)
-# ===== BULK UPLOAD STATE =====
 BULK_UPLOAD = 30
 
 
@@ -2949,7 +2950,7 @@ async def handle_check_subscription_callback(update, context):
     user_id = update.effective_user.id
 
     invalidate_subscription_cache(user_id)
-    await asyncio.sleep(1)
+    await asyncio.sleep(2)
 
     is_subscribed, not_subscribed = await check_user_subscribed(context.bot, user_id)
     if is_subscribed:
@@ -2970,6 +2971,7 @@ async def handle_check_subscription_callback(update, context):
             "⚠️ Siz hali barcha kanallarga obuna bo'lmadingiz!",
             show_alert=True
         )
+
 
 async def handle_channel_join_update(update, context):
     if update.chat_member is None:
@@ -3132,7 +3134,6 @@ async def admin_top_movies(update, context):
 # ===================== BULK UPLOAD HANDLERS =====================
 
 async def bulk_upload_start(update, context):
-    """Admin /bulk buyrug'i orqali boshlaydi."""
     if update.message.from_user.id != ADMIN_ID:
         return ConversationHandler.END
 
@@ -3151,7 +3152,6 @@ async def bulk_upload_start(update, context):
 
 
 async def bulk_receive_file(update, context):
-    """Har bir video/document qabul qilinadi."""
     msg = update.message
     user_id = msg.from_user.id
     if user_id != ADMIN_ID:
@@ -3223,7 +3223,6 @@ async def bulk_receive_file(update, context):
 
 
 async def bulk_finish(update, context):
-    """Jild nomini so'rash."""
     entries: list = context.user_data.get("bulk_entries", [])
     if not entries:
         await update.message.reply_text(
@@ -3243,7 +3242,6 @@ async def bulk_finish(update, context):
 
 
 async def bulk_save_with_name(update, context):
-    """Jild nomi olindi — saqlash."""
     folder_name = update.message.text.strip()
 
     if not folder_name or folder_name in ("❌ Bekor qilish", "/cancel"):
@@ -3287,11 +3285,6 @@ async def bulk_save_with_name(update, context):
 
 
 async def bulk_dispatch(update, context):
-    """
-    BULK_UPLOAD state da kelgan BARCHA xabarlarni yo'naltiradi:
-    - bulk_awaiting_name=True bo'lsa → bulk_save_with_name
-    - aks holda          → bulk_receive_file
-    """
     if context.user_data.get("bulk_awaiting_name"):
         return await bulk_save_with_name(update, context)
     return await bulk_receive_file(update, context)
@@ -3448,7 +3441,6 @@ def build_application():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_error_handler(log_error)
 
-    # Kino qo'shish conversation
     conv = ConversationHandler(
         entry_points=[
             MessageHandler(filters.VIDEO & filters.User(ADMIN_ID), handle_video),
@@ -3470,7 +3462,6 @@ def build_application():
         allow_reentry=True,
     )
 
-    # Tahrirlash conversation
     edit_conv = ConversationHandler(
         entry_points=[CommandHandler("edit", edit_start)],
         states={
@@ -3484,7 +3475,6 @@ def build_application():
         allow_reentry=True,
     )
 
-    # Jild conversation
     jild_conv = ConversationHandler(
         entry_points=[CommandHandler("jild", jild_start)],
         states={
@@ -3495,7 +3485,6 @@ def build_application():
         allow_reentry=True,
     )
 
-    # Broadcast conversation — matn/rasm VA poll bitta conversation ichida
     broadcast_conv = ConversationHandler(
         entry_points=[CommandHandler("adminlik", admin_broadcast_start)],
         states={
@@ -3520,7 +3509,6 @@ def build_application():
         allow_reentry=True,
     )
 
-    # AddChannel conversation
     addchannel_conv = ConversationHandler(
         entry_points=[CommandHandler("addchannel", admin_add_channel)],
         states={
@@ -3530,7 +3518,6 @@ def build_application():
         allow_reentry=True,
     )
 
-    # Ixtiyoriy obuna conversation
     ixtiyoriy_conv = ConversationHandler(
         entry_points=[CommandHandler("ixtiyoriyobuna", ixtiyoriy_obuna_start)],
         states={
@@ -3545,7 +3532,6 @@ def build_application():
         allow_reentry=True,
     )
 
-    # Qidiruv conversation
     search_conv = ConversationHandler(
         entry_points=[
             MessageHandler(
@@ -3569,7 +3555,6 @@ def build_application():
         per_message=False,
     )
 
-    # ===== BULK UPLOAD CONVERSATION =====
     bulk_conv = ConversationHandler(
         entry_points=[CommandHandler("bulk", bulk_upload_start)],
         states={
@@ -3584,7 +3569,6 @@ def build_application():
         allow_reentry=True,
     )
 
-    # Commandlar
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("delete", delete_movie))
     app.add_handler(CommandHandler("foydalanuvchi", show_user_count))
@@ -3599,7 +3583,6 @@ def build_application():
     app.add_handler(CommandHandler("barchasi", admin_all_movies))
     app.add_handler(CommandHandler("ixtiyoriyochirish", ixtiyoriy_remove_start))
 
-    # Conversation handlerlar — search_conv BIRINCHI, bulk_conv IKKINCHI bo'lishi SHART
     app.add_handler(search_conv)
     app.add_handler(bulk_conv)
     app.add_handler(conv)
@@ -3609,7 +3592,6 @@ def build_application():
     app.add_handler(addchannel_conv)
     app.add_handler(ixtiyoriy_conv)
 
-    # Callback handlerlar
     app.add_handler(CallbackQueryHandler(handle_check_subscription_callback, pattern="^check_subscription$"))
     app.add_handler(CallbackQueryHandler(admin_remove_channel_callback, pattern="^rmchannel:"))
     app.add_handler(CallbackQueryHandler(handle_series_part_callback, pattern=f"^{SERIES_CALLBACK_PREFIX}"))
@@ -3619,10 +3601,8 @@ def build_application():
     app.add_handler(CallbackQueryHandler(handle_getmovie_callback, pattern="^getmovie:"))
     app.add_handler(CallbackQueryHandler(ixtiyoriy_remove_callback, pattern="^rm_ixt:"))
 
-    # Kanal join tracking
     app.add_handler(ChatMemberHandler(handle_channel_join_update, ChatMemberHandler.CHAT_MEMBER))
 
-    # Oxirgi handlerlar
     app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     return app
