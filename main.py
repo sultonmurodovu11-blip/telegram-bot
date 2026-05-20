@@ -3319,20 +3319,6 @@ async def handle_message(update, context):
             await handle_user_aloqa(update, context)
             return
 
-        if VERIFICATION_BOT_URL:
-            started_at = get_user_started_at(user_id)
-            if started_at is None:
-                await update.message.reply_text(
-                    "⚠️ Botdan foydalanish uchun avval quyidagi botga o'ting va /start bosing:",
-                    reply_markup=get_verification_keyboard(),
-                )
-                return
-            elapsed = int(time.time()) - started_at
-            if elapsed < VERIFICATION_WAIT_SECONDS:
-                remaining = VERIFICATION_WAIT_SECONDS - elapsed
-                await update.message.reply_text(f"⏳ Iltimos, yana {remaining} soniya kuting.")
-                return
-
         is_subscribed, not_subscribed = await check_user_subscribed(context.bot, user_id)
         if not is_subscribed:
             await send_subscribe_required_message(update.message, not_subscribed)
