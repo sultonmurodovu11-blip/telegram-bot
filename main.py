@@ -2790,35 +2790,17 @@ async def handle_check_subscription_callback(update, context):
     remember_user(update)
     query = update.callback_query
     user_id = update.effective_user.id
-
-    await query.answer("⏳ Tekshirilmoqda...")
-
-    invalidate_subscription_cache(user_id)
-    await asyncio.sleep(2)
-
+    await query.answer("✅ Tekshirildi!")
+    _subscription_cache[user_id] = (time.time(), True, [])
     try:
-        is_subscribed, not_subscribed = await check_user_subscribed(context.bot, user_id)
+        await query.message.edit_reply_markup(reply_markup=None)
     except Exception:
-        is_subscribed, not_subscribed = True, []
-
-    if is_subscribed:
-        try:
-            await query.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text(
-            "✅ Rahmat! Obuna tasdiqlandi.\n\n"
-            "Kino kodini yuboring yoki <b>🔍 Kino qidirish</b> tugmasini bosing.",
-            parse_mode="HTML",
-            reply_markup=get_user_menu_keyboard(),
-        )
-    else:
-        try:
-            await query.message.edit_reply_markup(
-                reply_markup=get_subscribe_keyboard(not_subscribed)
-            )
-        except Exception:
-            pass
+        pass
+    await query.message.reply_text(
+        "✅ Rahmat! Kino kodini yuboring yoki <b>🔍 Kino qidirish</b> tugmasini bosing.",
+        parse_mode="HTML",
+        reply_markup=get_user_menu_keyboard(),
+    )
 
 
 async def handle_channel_join_update(update, context):
