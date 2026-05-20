@@ -683,7 +683,9 @@ async def check_user_subscribed(bot, user_id: int):
 async def _check_single_channel(bot, user_id: int, ch: dict):
     try:
         member = await bot.get_chat_member(chat_id=ch["channel_id"], user_id=user_id)
-        return member.status not in ("left", "kicked", "banned")
+        if member.status in ("member", "administrator", "creator"):
+            return True
+        return False
     except Exception as e:
         err_str = str(e).lower()
         if any(k in err_str for k in [
@@ -695,7 +697,9 @@ async def _check_single_channel(bot, user_id: int, ch: dict):
             "kicked",
             "bot was kicked",
         ]):
-            return False
+            return True
+        logger.warning(f"Kanal tekshirishda xato (channel_id={ch.get('channel_id')}): {e}")
+        return False
         logger.warning(f"Kanal tekshirishda xato (channel_id={ch.get('channel_id')}): {e}")
         return True
 
