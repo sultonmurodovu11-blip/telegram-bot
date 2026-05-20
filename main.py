@@ -624,7 +624,6 @@ def increment_user_view_count(user_id):
 
 
 # ===================== KANAL SUBSCRIPTION — TO'G'RILANGAN =====================
-
 async def check_user_subscribed(bot, user_id: int):
     global _subscription_cache
     now = time.time()
@@ -639,8 +638,14 @@ async def check_user_subscribed(bot, user_id: int):
     if not channels:
         _subscription_cache[user_id] = (now, True, [])
         return True, []
-    _subscription_cache[user_id] = (now, False, channels)
-    return False, channels
+    not_subscribed = []
+    for ch in channels:
+        is_member = await _check_single_channel(bot, user_id, ch)
+        if not is_member:
+            not_subscribed.append(ch)
+    is_fully_subscribed = len(not_subscribed) == 0
+    _subscription_cache[user_id] = (now, is_fully_subscribed, not_subscribed)
+    return is_fully_subscribed, not_subscribed
 
 async def _check_single_channel(bot, user_id: int, ch: dict):
     try:
@@ -2786,7 +2791,7 @@ async def admin_channels_stat(update, context):
 
 
 # ===================== CHECK_SUBSCRIPTION CALLBACK — TO'G'RILANGAN =====================
-async def handle_check_subscription_callback(update, context):
+
     remember_user(update)
     query = update.callback_query
     user_id = update.effective_user.id
