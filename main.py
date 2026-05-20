@@ -1051,7 +1051,7 @@ async def start(update, context):
 
     if not is_subscribed:
         await update.message.reply_text(
-            "🎬 Salom! Movie HD botiga xush kelibsiz!\n\n"
+            "🎬 Salom! KinoPlay botga xush kelibsiz!"
             "✅ Botdan foydalanish uchun avval quyidagi kanallarga obuna bo'ling:",
         )
         await send_subscribe_required_message(update.message, not_subscribed)
@@ -1059,7 +1059,7 @@ async def start(update, context):
 
     # Obuna bor — to'g'ridan-to'g'ri xush kelibsiz
     await update.message.reply_text(
-        "🎬 Salom! Movie HD botiga xush kelibsiz!\n\n"
+        "🎬 Salom! KinoPlay botga xush kelibsiz!"
         "✅ Kino kodini yuboring va filmni oling!\n\n"
         "🔍 Kino nomini yoki kodini qidirish uchun <b>🔍 Kino qidirish</b> tugmasini bosing!\n\n"
         "Masalan: <code>1</code> yoki <code>25</code> yoki <code>Ronaldo</code>",
