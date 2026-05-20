@@ -671,44 +671,18 @@ async def check_user_subscribed(bot, user_id: int):
 
 
 async def _check_single_channel(bot, user_id: int, ch: dict):
-    """
-    Bitta kanalda foydalanuvchi obunasini tekshiradi.
-    True = obuna bor yoki tekshirib bo'lmadi (o'tkazib yuboriladi)
-    False = obuna yo'q (aniq)
-    """
     try:
-        member = await bot.get_chat_member(chat_id=ch["channel_id"], user_id=user_id)
+        member = await asyncio.wait_for(
+            bot.get_chat_member(chat_id=ch["channel_id"], user_id=user_id),
+            timeout=5.0
+        )
         status = member.status
         if status in ("member", "administrator", "creator"):
             return True
-        # "left", "kicked", "restricted" — obuna yo'q
         return False
     except Exception as e:
-        err_str = str(e).lower()
-        # Bu xatolar bo'lsa — kanal muammosi, foydalanuvchini bloklmaylik
-        skip_errors = [
-            "member list is inaccessible",
-            "chat not found",
-            "bot is not a member",
-            "not enough rights",
-            "forbidden",
-            "kicked",
-            "bot was kicked",
-            "user not found",
-            "chat_id_invalid",
-        ]
-        if any(k in err_str for k in skip_errors):
-            logger.warning(f"Kanal {ch.get('channel_id')} tekshirib bo'lmadi (skip): {e}")
-            return True  # Kanal muammosi — o'tkazib yuborish
-        logger.warning(f"Kanal tekshirishda kutilmagan xato (channel_id={ch.get('channel_id')}): {e}")
-        return True  # Noaniq xato — foydalanuvchini bloklmaylik
-
-
-def invalidate_subscription_cache(user_id: int):
-    """Foydalanuvchi cache ni o'chirish (obuna tekshirishni majburlash)"""
-    _subscription_cache.pop(user_id, None)
-
-
+        logger.warning(f"Kanal {ch.get('channel_id')} tekshirib bo'lmadi: {e}")
+        return True
 def get_subscribe_keyboard(not_subscribed_channels: list):
     rows = []
     for ch in not_subscribed_channels:
