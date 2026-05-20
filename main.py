@@ -24,7 +24,6 @@ ADMIN_PHONE = os.environ.get("ADMIN_PHONE", "+998941444654").strip()
 
 OPTIONAL_CHANNELS_ENV = os.environ.get("OPTIONAL_CHANNELS", "").strip()
 
-# VERIFICATION O'CHIRILDI — faqat kanal obunasi tekshiriladi
 VERIFICATION_BOT_URL = ""
 VERIFICATION_WAIT_SECONDS = 15
 
@@ -66,8 +65,6 @@ ChatMemberHandler = None
 MongoClient = None
 PyMongoError = Exception
 
-# ===================== SUBSCRIPTION CACHE =====================
-# TTL oshirildi: 30 soniya (avval 2 soniya edi — juda qisqa)
 _subscription_cache: dict[int, tuple[float, bool, list]] = {}
 SUBSCRIPTION_CACHE_TTL = 5
 
@@ -623,7 +620,28 @@ def increment_user_view_count(user_id):
         pass
 
 
-# ===================== KANAL SUBSCRIPTION — TO'G'RILANGAN =====================
+# ===================== SUBSCRIPTION — TO'LIQ TO'G'RILANGAN =====================
+
+def invalidate_subscription_cache(user_id: int):
+    global _subscription_cache
+    _subscription_cache.pop(user_id, None)
+
+
+async def _check_single_channel(bot, user_id: int, ch: dict):
+    try:
+        member = await asyncio.wait_for(
+            bot.get_chat_member(chat_id=ch["channel_id"], user_id=user_id),
+            timeout=5.0
+        )
+        status = member.status
+        if status in ("member", "administrator", "creator"):
+            return True
+        return False
+    except Exception as e:
+        logger.warning(f"Kanal {ch.get('channel_id')} tekshirib bo'lmadi: {e}")
+        return True
+
+
 async def check_user_subscribed(bot, user_id: int):
     global _subscription_cache
     now = time.time()
@@ -647,19 +665,7 @@ async def check_user_subscribed(bot, user_id: int):
     _subscription_cache[user_id] = (now, is_fully_subscribed, not_subscribed)
     return is_fully_subscribed, not_subscribed
 
-async def _check_single_channel(bot, user_id: int, ch: dict):
-    try:
-        member = await asyncio.wait_for(
-            bot.get_chat_member(chat_id=ch["channel_id"], user_id=user_id),
-            timeout=5.0
-        )
-        status = member.status
-        if status in ("member", "administrator", "creator"):
-            return True
-        return False
-    except Exception as e:
-        logger.warning(f"Kanal {ch.get('channel_id')} tekshirib bo'lmadi: {e}")
-        return True
+
 def get_subscribe_keyboard(not_subscribed_channels: list):
     rows = []
     for ch in not_subscribed_channels:
@@ -976,7 +982,6 @@ async def reply_service_unavailable(update):
         await update.callback_query.message.reply_text(SERVICE_UNAVAILABLE_TEXT)
 
 
-# ===================== START — TO'G'RILANGAN =====================
 async def start(update, context):
     remember_user(update)
     user_id = update.message.from_user.id
@@ -994,7 +999,6 @@ async def start(update, context):
     except Exception:
         logger.exception("Foydalanuvchi started_at ni saqlashda xato")
 
-    # Obuna tekshirish
     try:
         is_subscribed, not_subscribed = await check_user_subscribed(context.bot, user_id)
     except Exception:
@@ -1002,15 +1006,14 @@ async def start(update, context):
 
     if not is_subscribed:
         await update.message.reply_text(
-            "🎬 Salom! KinoPlay botga xush kelibsiz!"
+            "🎬 Salom! KinoPlay botga xush kelibsiz!\n\n"
             "✅ Botdan foydalanish uchun avval quyidagi kanallarga obuna bo'ling:",
         )
         await send_subscribe_required_message(update.message, not_subscribed)
         return
 
-    # Obuna bor — to'g'ridan-to'g'ri xush kelibsiz
     await update.message.reply_text(
-        "🎬 Salom! KinoPlay botga xush kelibsiz!"
+        "🎬 Salom! KinoPlay botga xush kelibsiz!\n\n"
         "✅ Kino kodini yuboring va filmni oling!\n\n"
         "🔍 Kino nomini yoki kodini qidirish uchun <b>🔍 Kino qidirish</b> tugmasini bosing!\n\n"
         "Masalan: <code>1</code> yoki <code>25</code> yoki <code>Ronaldo</code>",
@@ -1034,8 +1037,6 @@ def seconds_to_hhmmss(seconds: int) -> str:
     else:
         return f"{minutes}:{secs:02d}"
 
-
-# ===================== QIDIRUV CONVERSATION =====================
 
 async def search_start(update, context):
     remember_user(update)
@@ -1065,17 +1066,11 @@ async def search_get_input(update, context):
     user_id = update.message.from_user.id
 
     if text == "❌ Qidiruvni bekor qilish":
-        await update.message.reply_text(
-            "❌ Qidiruv bekor qilindi.",
-            reply_markup=get_user_menu_keyboard(),
-        )
+        await update.message.reply_text("❌ Qidiruv bekor qilindi.", reply_markup=get_user_menu_keyboard())
         return ConversationHandler.END
 
     if not text:
-        await update.message.reply_text(
-            "Kino nomi yoki kodi bo'sh bo'lmasin. Qayta yozing:",
-            reply_markup=get_search_cancel_keyboard(),
-        )
+        await update.message.reply_text("Kino nomi yoki kodi bo'sh bo'lmasin. Qayta yozing:", reply_markup=get_search_cancel_keyboard())
         return SEARCH_INPUT
 
     if text.isdigit():
@@ -1086,20 +1081,15 @@ async def search_get_input(update, context):
             logger.exception("Kod bo'yicha qidirishda xato")
             await update.message.reply_text(SERVICE_UNAVAILABLE_TEXT, reply_markup=get_user_menu_keyboard())
             return ConversationHandler.END
-
         if result == "not_found":
             await update.message.reply_text(
                 f"❌ <b>{code}</b> kodli kino topilmadi.\n\nBoshqa nom yoki kod yozing:",
                 parse_mode="HTML",
                 reply_markup=get_search_cancel_keyboard(),
             )
-            return SEARCH_INPUT
         else:
-            await update.message.reply_text(
-                "Yana qidirish uchun nom yoki kod yozing:",
-                reply_markup=get_search_cancel_keyboard(),
-            )
-            return SEARCH_INPUT
+            await update.message.reply_text("Yana qidirish uchun nom yoki kod yozing:", reply_markup=get_search_cancel_keyboard())
+        return SEARCH_INPUT
 
     if len(text) < 2:
         await update.message.reply_text("⚠️ Kamida 2 ta harf yozing.", reply_markup=get_search_cancel_keyboard())
@@ -1143,7 +1133,6 @@ async def search_get_input(update, context):
         til = movie.get("til", "-")
         lines.append(f"🎬 {escape_html(nom)}\n   🎥 {sifat} | 🌐 {til} | 🆔 Kod: <b>{code}</b>\n")
         buttons.append([InlineKeyboardButton(f"🎬 {nom} [{code}]", callback_data=f"getmovie:{code}")])
-
     lines.append("👆 Quyidagi tugmalardan birini bosing yoki kodini yozing:")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
     return SEARCH_INPUT
@@ -1156,18 +1145,15 @@ async def _find_and_send_by_code(message, code: str, user_id: int) -> str:
         if folder_movies:
             await send_folder_parts_prompt(message, folder_data, folder_movies)
             return "folder"
-
     series_data = get_series_range_by_code(code)
     if series_data is not None:
         movies = get_movies_in_range(series_data["start_code_num"], series_data["end_code_num"])
         if movies:
             await send_series_parts_prompt(message, series_data, movies)
             return "series"
-
     data = get_movie(code)
     if not data:
         return "not_found"
-
     increment_view_count(code)
     await send_movie_to_chat(message, code, data, user_id=user_id)
     return "sent"
@@ -1184,27 +1170,21 @@ async def handle_getmovie_callback(update, context):
     if query is None:
         return
     await query.answer()
-
     code = query.data[len("getmovie:"):]
     user_id = update.effective_user.id if update.effective_user else None
-
     try:
         data = get_movie(code)
     except Exception:
         await query.message.reply_text(SERVICE_UNAVAILABLE_TEXT)
         return
-
     if not data:
         await query.message.reply_text(f"❌ {code} kodli kino topilmadi.")
         return
-
     increment_view_count(code)
     if user_id and user_id != ADMIN_ID:
         increment_user_view_count(user_id)
     await send_movie_to_chat(query.message, code, data, user_id=user_id)
 
-
-# ===================== FOYDALANUVCHI MENYU =====================
 
 async def handle_user_reklama(update, context):
     await update.message.reply_text(
@@ -1235,11 +1215,9 @@ async def handle_user_yangi_filmlar(update, context):
     except Exception:
         await reply_service_unavailable(update)
         return
-
     if not movies:
         await update.message.reply_text("🎬 Hali kino qo'shilmagan.", reply_markup=get_user_menu_keyboard())
         return
-
     lines = ["🎬 Oxirgi qo'shilgan kinolar:\n"]
     for i, movie in enumerate(movies, start=1):
         nom = movie.get("nom", "-")
@@ -1253,7 +1231,6 @@ async def handle_user_yangi_filmlar(update, context):
 async def handle_user_profil(update, context):
     user = update.message.from_user
     user_id = user.id
-
     try:
         user_doc = get_user_doc(user_id)
         fav_codes = get_favorites(user_id)
@@ -1261,17 +1238,14 @@ async def handle_user_profil(update, context):
     except Exception:
         await reply_service_unavailable(update)
         return
-
     first_name = user.first_name or "-"
     last_name = user.last_name or ""
     username = f"@{user.username}" if user.username else "Yo'q"
     full_name = f"{first_name} {last_name}".strip()
-
     started_at = user_doc.get("started_at") if user_doc else None
     reg_date = time.strftime("%Y-%m-%d", time.localtime(started_at)) if started_at else "Noma'lum"
     last_seen = user_doc.get("last_seen_at") if user_doc else None
     last_seen_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(last_seen)) if last_seen else "Noma'lum"
-
     await update.message.reply_text(
         f"👤 Sizning profilingiz\n\n"
         f"🆔 ID: <code>{user_id}</code>\n"
@@ -1291,36 +1265,29 @@ async def handle_user_obuna(update, context):
         optional_channels = get_all_optional_channels_db()
     except Exception:
         optional_channels = []
-
     if not optional_channels:
         await update.message.reply_text(
             "📋 Hozircha tavsiya kanallar yo'q.\n\nKino kodini yuboring va filmni oling!",
             reply_markup=get_user_menu_keyboard(),
         )
         return
-
     rows = []
     for ch in optional_channels:
         title = ch.get("title", "Kanalga o'tish")
         link = ch.get("link", "")
         rows.append([InlineKeyboardButton(f"📢 {title}", url=link)])
-
     markup = InlineKeyboardMarkup(rows)
     first_photo = optional_channels[0].get("photo_id", "") if optional_channels else ""
     if first_photo:
         await update.message.reply_photo(
             photo=first_photo,
-            caption=(
-                "📋 <b>Bizning kanallarimiz</b>\n\n"
-                "Quyidagi kanallarga qo'shiling va eng so'nggi kinolardan xabardor bo'ling! 👇"
-            ),
+            caption="📋 <b>Bizning kanallarimiz</b>\n\nQuyidagi kanallarga qo'shiling va eng so'nggi kinolardan xabardor bo'ling! 👇",
             parse_mode="HTML",
             reply_markup=markup,
         )
     else:
         await update.message.reply_text(
-            "📋 <b>Bizning kanallarimiz</b>\n\n"
-            "Quyidagi kanallarga qo'shiling va eng so'nggi kinolardan xabardor bo'ling! 👇",
+            "📋 <b>Bizning kanallarimiz</b>\n\nQuyidagi kanallarga qo'shiling va eng so'nggi kinolardan xabardor bo'ling! 👇",
             parse_mode="HTML",
             reply_markup=markup,
         )
@@ -1338,13 +1305,10 @@ async def handle_user_aloqa(update, context):
     )
 
 
-# ===================== IXTIYORIY OBUNA CONVERSATION =====================
-
 async def ixtiyoriy_obuna_start(update, context):
     remember_user(update)
     if update.message.from_user.id != ADMIN_ID:
         return ConversationHandler.END
-
     await update.message.reply_text(
         "📢 Ixtiyoriy kanal qo'shish\n\n"
         "1️⃣ Kanal linkini yuboring:\n"
@@ -1357,43 +1321,29 @@ async def ixtiyoriy_obuna_start(update, context):
 
 async def ixtiyoriy_get_link(update, context):
     link = update.message.text.strip()
-
     if link in ("❌ Bekor qilish", "/cancel"):
         await update.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
         return ConversationHandler.END
-
     if not (link.startswith("https://t.me/") or link.startswith("http://t.me/")):
-        await update.message.reply_text(
-            "⚠️ Noto'g'ri link formati.\nhttps://t.me/username shaklida yuboring:"
-        )
+        await update.message.reply_text("⚠️ Noto'g'ri link formati.\nhttps://t.me/username shaklida yuboring:")
         return IXTIYORIY_LINK
-
     context.user_data["ixt_link"] = link
-    await update.message.reply_text(
-        "2️⃣ Kanal nomini yuboring:\nMisol: 🎬 Kino Play\n\n❌ Bekor qilish uchun /cancel"
-    )
+    await update.message.reply_text("2️⃣ Kanal nomini yuboring:\nMisol: 🎬 Kino Play\n\n❌ Bekor qilish uchun /cancel")
     return IXTIYORIY_NOM
 
 
 async def ixtiyoriy_get_nom(update, context):
     nom = update.message.text.strip()
-
     if nom in ("❌ Bekor qilish", "/cancel"):
         await update.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
         return ConversationHandler.END
-
     if not nom:
         await update.message.reply_text("Nom bo'sh bo'lmasin. Qayta yuboring:")
         return IXTIYORIY_NOM
-
     context.user_data["ixt_nom"] = nom
     await update.message.reply_text(
         "3️⃣ Kanal rasmi/logosini yuboring:\n(Ixtiyoriy — rasmsiz saqlash uchun pastdagi tugmani bosing)",
-        reply_markup=ReplyKeyboardMarkup(
-            [["⏭ Rasmsiz saqlash"]],
-            resize_keyboard=True,
-            one_time_keyboard=True,
-        ),
+        reply_markup=ReplyKeyboardMarkup([["⏭ Rasmsiz saqlash"]], resize_keyboard=True, one_time_keyboard=True),
     )
     return IXTIYORIY_RASM
 
@@ -1401,7 +1351,6 @@ async def ixtiyoriy_get_nom(update, context):
 async def ixtiyoriy_get_rasm(update, context):
     msg = update.message
     photo_id = ""
-
     if msg.text and msg.text.strip() in ("⏭ Rasmsiz saqlash", "❌ Bekor qilish", "/cancel"):
         if msg.text.strip() in ("❌ Bekor qilish", "/cancel"):
             await msg.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
@@ -1415,16 +1364,13 @@ async def ixtiyoriy_get_rasm(update, context):
             reply_markup=ReplyKeyboardMarkup([["⏭ Rasmsiz saqlash"]], resize_keyboard=True, one_time_keyboard=True),
         )
         return IXTIYORIY_RASM
-
     link = context.user_data.get("ixt_link", "")
     nom = context.user_data.get("ixt_nom", "")
-
     try:
         add_optional_channel_db(link, nom, photo_id)
     except Exception:
         await msg.reply_text(SERVICE_UNAVAILABLE_TEXT, reply_markup=get_admin_menu_keyboard())
         return ConversationHandler.END
-
     photo_note = "✅ Rasm saqlandi" if photo_id else "📷 Rasmsiz saqlandi"
     await msg.reply_text(
         f"✅ Ixtiyoriy kanal qo'shildi!\n\n📢 Nom: {nom}\n🔗 Link: {link}\n{photo_note}\n\n"
@@ -1438,30 +1384,20 @@ async def ixtiyoriy_remove_start(update, context):
     remember_user(update)
     if update.message.from_user.id != ADMIN_ID:
         return
-
     try:
         channels = get_all_optional_channels_db()
     except Exception:
         await reply_service_unavailable(update)
         return
-
     if not channels:
-        await update.message.reply_text(
-            "Hali ixtiyoriy kanal qo'shilmagan.\n\nQo'shish uchun /ixtiyoriyobuna",
-            reply_markup=get_admin_menu_keyboard(),
-        )
+        await update.message.reply_text("Hali ixtiyoriy kanal qo'shilmagan.\n\nQo'shish uchun /ixtiyoriyobuna", reply_markup=get_admin_menu_keyboard())
         return
-
     lines = ["📋 Ixtiyoriy kanallar:\n"]
     buttons = []
     for i, ch in enumerate(channels, 1):
         lines.append(f"{i}. {ch.get('title', '-')} — {ch.get('link', '-')}")
-        buttons.append([InlineKeyboardButton(
-            f"🗑 {ch.get('title', str(i))} ni o'chirish",
-            callback_data=f"rm_ixt:{ch['link']}"
-        )])
+        buttons.append([InlineKeyboardButton(f"🗑 {ch.get('title', str(i))} ni o'chirish", callback_data=f"rm_ixt:{ch['link']}")])
     buttons.append([InlineKeyboardButton("❌ Bekor", callback_data="rm_ixt:cancel")])
-
     await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
 
 
@@ -1470,12 +1406,10 @@ async def ixtiyoriy_remove_callback(update, context):
     await query.answer()
     if update.effective_user.id != ADMIN_ID:
         return
-
     action = query.data[len("rm_ixt:"):]
     if action == "cancel":
         await query.message.edit_reply_markup(reply_markup=None)
         return
-
     link = action
     try:
         channels = get_all_optional_channels_db()
@@ -1485,15 +1419,9 @@ async def ixtiyoriy_remove_callback(update, context):
     except Exception:
         await query.message.reply_text("❌ O'chirishda xato.")
         return
-
     await query.message.edit_reply_markup(reply_markup=None)
-    await query.message.reply_text(
-        f"✅ '{title}' ixtiyoriy kanaldan o'chirildi.",
-        reply_markup=get_admin_menu_keyboard(),
-    )
+    await query.message.reply_text(f"✅ '{title}' ixtiyoriy kanaldan o'chirildi.", reply_markup=get_admin_menu_keyboard())
 
-
-# ===================== BROADCAST =====================
 
 async def _remove_broadcast_stop_button(bot, chat_id, message_id):
     global _broadcast_status_message_id
@@ -1518,8 +1446,7 @@ async def admin_broadcast_start(update, context):
         "📢 Nima yubormoqchisiz?",
         reply_markup=ReplyKeyboardMarkup(
             [["📝 Matn/Rasm yuborish", "📊 Sorovnoma yuborish"], ["❌ Bekor qilish"]],
-            resize_keyboard=True,
-            one_time_keyboard=True,
+            resize_keyboard=True, one_time_keyboard=True,
         ),
     )
     return BC_GET_TEXT
@@ -1530,29 +1457,23 @@ async def bc_get_text(update, context):
     if text in ("❌ Bekor qilish", "/cancel"):
         await update.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
         return ConversationHandler.END
-
     if text == "📊 Sorovnoma yuborish":
         await update.message.reply_text(
             "📊 Sorovnoma savolini yozing:\n\nMisol: <b>Qaysi maktabda o'qiysiz?</b>\n\n❌ Bekor qilish uchun /cancel",
-            parse_mode="HTML",
-            reply_markup=get_bc_cancel_keyboard(),
+            parse_mode="HTML", reply_markup=get_bc_cancel_keyboard(),
         )
         return BC_POLL_QUESTION
-
     if text == "📝 Matn/Rasm yuborish":
         await update.message.reply_text(
             "📝 Yubormoqchi bo'lgan matnni kiriting.\n"
             "Formatlash (HTML) ishlaydi:\n  <b>qalin matn</b>\n  <i>kursiv matn</i>\n  <code>kod</code>\n\n"
             "❌ Bekor qilish uchun /cancel",
-            parse_mode="HTML",
-            reply_markup=get_bc_cancel_keyboard(),
+            parse_mode="HTML", reply_markup=get_bc_cancel_keyboard(),
         )
         return BC_GET_TEXT
-
     if not text:
         await update.message.reply_text("Matn bo'sh bo'lmasin. Qayta yuboring:")
         return BC_GET_TEXT
-
     context.user_data["bc_text"] = text
     context.user_data["bc_media"] = None
     context.user_data["bc_media_type"] = None
@@ -1568,42 +1489,29 @@ async def bc_poll_get_question(update, context):
     if text in ("❌ Bekor qilish", "/cancel"):
         await update.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
         return ConversationHandler.END
-
     if not text:
         await update.message.reply_text("Savol bo'sh bo'lmasin. Qayta yozing:", reply_markup=get_bc_cancel_keyboard())
         return BC_POLL_QUESTION
-
     if len(text) > 300:
         await update.message.reply_text("⚠️ Savol 300 ta belgidan oshmasin. Qayta yozing:", reply_markup=get_bc_cancel_keyboard())
         return BC_POLL_QUESTION
-
     context.user_data["bc_poll_question"] = text
     context.user_data["bc_poll_options"] = []
-
     await update.message.reply_text(
-        "✅ Savol qabul qilindi!\n\n"
-        "📝 Endi javob variantlarini yuboring — <b>har birini alohida xabar</b> qilib yuboring.\n\n"
-        "Kamida 2 ta, ko'pi bilan 10 ta variant bo'lishi mumkin.\n\n"
-        "Variantlarni kiritib bo'lgach <b>✅ Tugatish</b> tugmasini bosing.\n\n"
-        "❌ Bekor qilish uchun /cancel",
+        "✅ Savol qabul qilindi!\n\n📝 Endi javob variantlarini yuboring — <b>har birini alohida xabar</b> qilib yuboring.\n\n"
+        "Kamida 2 ta, ko'pi bilan 10 ta variant bo'lishi mumkin.\n\nVariantlarni kiritib bo'lgach <b>✅ Tugatish</b> tugmasini bosing.\n\n❌ Bekor qilish uchun /cancel",
         parse_mode="HTML",
-        reply_markup=ReplyKeyboardMarkup(
-            [["✅ Tugatish"], ["❌ Bekor qilish"]],
-            resize_keyboard=True, one_time_keyboard=False,
-        ),
+        reply_markup=ReplyKeyboardMarkup([["✅ Tugatish"], ["❌ Bekor qilish"]], resize_keyboard=True, one_time_keyboard=False),
     )
     return BC_POLL_OPTIONS
 
 
 async def bc_poll_get_options(update, context):
     text = update.message.text.strip()
-
     if text in ("❌ Bekor qilish", "/cancel"):
         await update.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
         return ConversationHandler.END
-
     options = context.user_data.get("bc_poll_options", [])
-
     if text == "✅ Tugatish":
         if len(options) < 2:
             await update.message.reply_text(
@@ -1611,14 +1519,12 @@ async def bc_poll_get_options(update, context):
                 reply_markup=ReplyKeyboardMarkup([["✅ Tugatish"], ["❌ Bekor qilish"]], resize_keyboard=True, one_time_keyboard=False),
             )
             return BC_POLL_OPTIONS
-
         question = context.user_data.get("bc_poll_question", "")
         options_text = "\n".join([f"  {i+1}. {opt}" for i, opt in enumerate(options)])
         await update.message.reply_text(
             f"📊 Sorovnoma ko'rinishi:\n\n❓ <b>{escape_html(question)}</b>\n\n{escape_html(options_text)}\n\n"
             f"🔒 Anonim ovoz berish\n👁 Natijalar faqat adminga ko'rinadi\n\nYuborishni tasdiqlaysizmi?",
-            parse_mode="HTML",
-            reply_markup=ReplyKeyboardRemove(),
+            parse_mode="HTML", reply_markup=ReplyKeyboardRemove(),
         )
         confirm_markup = InlineKeyboardMarkup([[
             InlineKeyboardButton("✅ Yuborish", callback_data="bc_poll_yes"),
@@ -1627,25 +1533,20 @@ async def bc_poll_get_options(update, context):
         ]])
         await update.message.reply_text("Tanlov:", reply_markup=confirm_markup)
         return BC_POLL_CONFIRM
-
     if not text:
         await update.message.reply_text("Variant bo'sh bo'lmasin.")
         return BC_POLL_OPTIONS
-
     if len(text) > 100:
         await update.message.reply_text("⚠️ Variant 100 ta belgidan oshmasin. Qayta yozing:")
         return BC_POLL_OPTIONS
-
     if len(options) >= 10:
         await update.message.reply_text(
             "⚠️ Ko'pi bilan 10 ta variant bo'lishi mumkin.\n✅ Tugatish tugmasini bosing.",
             reply_markup=ReplyKeyboardMarkup([["✅ Tugatish"], ["❌ Bekor qilish"]], resize_keyboard=True, one_time_keyboard=False),
         )
         return BC_POLL_OPTIONS
-
     options.append(text)
     context.user_data["bc_poll_options"] = options
-
     await update.message.reply_text(
         f"✅ Variant qo'shildi: <b>{escape_html(text)}</b>\nJami: {len(options)} ta variant\n\nYana variant yuboring yoki ✅ Tugatish tugmasini bosing.",
         parse_mode="HTML",
@@ -1662,46 +1563,34 @@ async def bc_poll_confirm_callback(update, context):
     await query.answer()
     if update.effective_user.id != ADMIN_ID:
         return
-
     if query.data == "bc_cancel":
         await query.message.edit_reply_markup(reply_markup=None)
         await query.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
         return ConversationHandler.END
-
     if query.data == "bc_poll_edit":
         await query.message.edit_reply_markup(reply_markup=None)
         context.user_data["bc_poll_options"] = []
         await query.message.reply_text("Yangi savol yozing:\n\n❌ Bekor qilish uchun /cancel", reply_markup=get_bc_cancel_keyboard())
         return BC_POLL_QUESTION
-
     if query.data == "bc_poll_yes":
         await query.message.edit_reply_markup(reply_markup=None)
-
         question = context.user_data.get("bc_poll_question", "")
         options = context.user_data.get("bc_poll_options", [])
-
         try:
             user_ids = get_all_user_ids()
         except Exception:
             await query.message.reply_text(SERVICE_UNAVAILABLE_TEXT)
             return ConversationHandler.END
-
         if not user_ids:
             await query.message.reply_text("Bazada foydalanuvchilar topilmadi.", reply_markup=get_admin_menu_keyboard())
             return ConversationHandler.END
-
         total = len(user_ids)
         taxminiy = round(total * 0.09 / 60)
         chat_id = update.effective_chat.id
-
         try:
-            await context.bot.send_poll(
-                chat_id=chat_id, question=question, options=options,
-                is_anonymous=True, allows_multiple_answers=False,
-            )
+            await context.bot.send_poll(chat_id=chat_id, question=question, options=options, is_anonymous=True, allows_multiple_answers=False)
         except Exception:
             logger.exception("Admin preview poll yuborishda xato")
-
         status_msg = await context.bot.send_message(
             chat_id=chat_id,
             text=f"📊 Sorovnoma yuborish boshlandi!\nJami: {total} ta foydalanuvchi\nTaxminiy vaqt: ~{taxminiy} daqiqa",
@@ -1727,7 +1616,6 @@ async def bc_poll_confirm_callback(update, context):
                     else:
                         failed += 1
                 await asyncio.sleep(0.09)
-
             await _remove_broadcast_stop_button(bot, chat_id, _broadcast_status_message_id)
             stopped_early = not _broadcast_active
             _broadcast_active = False
@@ -1742,7 +1630,6 @@ async def bc_poll_confirm_callback(update, context):
 
         asyncio.create_task(do_send_poll())
         return ConversationHandler.END
-
     return BC_POLL_CONFIRM
 
 
@@ -1756,7 +1643,6 @@ async def bc_get_media(update, context):
         context.user_data["bc_media_type"] = None
         await msg.reply_text("🔗 Xabarga inline tugma qo'shmoqchimisiz?", reply_markup=get_bc_ask_button_keyboard())
         return BC_ASK_BUTTON
-
     if msg.photo:
         context.user_data["bc_media"] = msg.photo[-1].file_id
         context.user_data["bc_media_type"] = "photo"
@@ -1772,7 +1658,6 @@ async def bc_get_media(update, context):
     else:
         await msg.reply_text("⚠️ Faqat rasm, GIF yoki video yuboring.", reply_markup=get_bc_media_skip_keyboard())
         return BC_GET_MEDIA
-
     await msg.reply_text(f"✅ {media_label} qabul qilindi!\n\n🔗 Xabarga inline tugma qo'shmoqchimisiz?", reply_markup=get_bc_ask_button_keyboard())
     return BC_ASK_BUTTON
 
@@ -1825,11 +1710,9 @@ async def _bc_show_preview(update, context):
     bc_btn_name = d.get("bc_btn_name")
     bc_media = d.get("bc_media")
     bc_media_type = d.get("bc_media_type")
-
     user_markup = None
     if bc_url and bc_btn_name:
         user_markup = InlineKeyboardMarkup([[InlineKeyboardButton(bc_btn_name, url=bc_url)]])
-
     if bc_media and bc_media_type:
         preview_caption = f"👁 Ko'rinishi (preview):\n\n{bc_text}"
         try:
@@ -1851,7 +1734,6 @@ async def _bc_show_preview(update, context):
             await update.message.reply_text(preview_header + bc_text + preview_footer, reply_markup=ReplyKeyboardRemove(), parse_mode="HTML")
         except Exception:
             await update.message.reply_text(preview_header + bc_text + preview_footer, reply_markup=ReplyKeyboardRemove())
-
     confirm_markup = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Yuborish", callback_data="bc_yes"),
         InlineKeyboardButton("✏️ Qayta", callback_data="bc_edit"),
@@ -1905,17 +1787,14 @@ async def bc_confirm_callback(update, context):
     await query.answer()
     if update.effective_user.id != ADMIN_ID:
         return
-
     if query.data == "bc_cancel":
         await query.message.edit_reply_markup(reply_markup=None)
         await query.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
         return ConversationHandler.END
-
     if query.data == "bc_edit":
         await query.message.edit_reply_markup(reply_markup=None)
         await query.message.reply_text("Yangi matnni yuboring:", reply_markup=get_bc_cancel_keyboard())
         return BC_GET_TEXT
-
     if query.data == "bc_yes":
         await query.message.edit_reply_markup(reply_markup=None)
         d = context.user_data
@@ -1924,25 +1803,20 @@ async def bc_confirm_callback(update, context):
         bc_btn_name = d.get("bc_btn_name")
         bc_media = d.get("bc_media")
         bc_media_type = d.get("bc_media_type")
-
         user_markup = None
         if bc_url and bc_btn_name:
             user_markup = InlineKeyboardMarkup([[InlineKeyboardButton(bc_btn_name, url=bc_url)]])
-
         try:
             user_ids = get_all_user_ids()
         except Exception:
             await query.message.reply_text(SERVICE_UNAVAILABLE_TEXT)
             return ConversationHandler.END
-
         if not user_ids:
             await query.message.reply_text("Bazada foydalanuvchilar topilmadi.", reply_markup=get_admin_menu_keyboard())
             return ConversationHandler.END
-
         total = len(user_ids)
         taxminiy = round(total * 0.09 / 60)
         chat_id = update.effective_chat.id
-
         try:
             preview_msg = await _send_bc_preview_to_admin(context.bot, chat_id, bc_text, bc_media, bc_media_type, user_markup)
             if preview_msg:
@@ -1955,7 +1829,6 @@ async def bc_confirm_callback(update, context):
                 })
         except Exception:
             logger.exception("Admin preview yuborishda xato")
-
         status_msg = await context.bot.send_message(
             chat_id=chat_id,
             text=f"📢 Yuborish boshlandi!\nJami: {total} ta foydalanuvchi\nTaxminiy vaqt: ~{taxminiy} daqiqa",
@@ -1981,7 +1854,6 @@ async def bc_confirm_callback(update, context):
                     else:
                         failed += 1
                 await asyncio.sleep(0.09)
-
             await _remove_broadcast_stop_button(bot, chat_id, _broadcast_status_message_id)
             stopped_early = not _broadcast_active
             _broadcast_active = False
@@ -1996,7 +1868,6 @@ async def bc_confirm_callback(update, context):
 
         asyncio.create_task(do_send())
         return ConversationHandler.END
-
     return BC_CONFIRM
 
 
@@ -2049,10 +1920,7 @@ async def admin_delete_menu(update, context):
         return
     msgs = _admin_sent_messages.get(ADMIN_ID, [])
     if not msgs:
-        await update.message.reply_text(
-            "📭 O'chiriladigan xabar yo'q.\n\n(Bot qayta ishga tushsa ro'yxat tozalanadi)",
-            reply_markup=get_admin_menu_keyboard(),
-        )
+        await update.message.reply_text("📭 O'chiriladigan xabar yo'q.\n\n(Bot qayta ishga tushsa ro'yxat tozalanadi)", reply_markup=get_admin_menu_keyboard())
         return
     lines = ["🗑 Qaysi xabarni o'chirasiz?\n"]
     for i, m in enumerate(msgs, start=1):
@@ -2073,7 +1941,6 @@ async def admin_delete_bc_callback(update, context):
         return
     msgs = _admin_sent_messages.get(ADMIN_ID, [])
     action = query.data.split(":", 1)[1]
-
     if action == "cancel":
         await query.message.edit_reply_markup(reply_markup=None)
         return
@@ -2205,9 +2072,7 @@ async def handle_video(update, context):
         await reply_service_unavailable(update)
         return ConversationHandler.END
     if existing_movie:
-        await update.message.reply_text(
-            f"⚠️ Bu fayl allaqachon bazada bor.\nKod: {existing_movie['code']}\nNom: {existing_movie['nom']}"
-        )
+        await update.message.reply_text(f"⚠️ Bu fayl allaqachon bazada bor.\nKod: {existing_movie['code']}\nNom: {existing_movie['nom']}")
         return ConversationHandler.END
     duration_seconds = update.message.video.duration or 0
     if duration_seconds > 0:
@@ -2245,9 +2110,7 @@ async def handle_document(update, context):
         await reply_service_unavailable(update)
         return ConversationHandler.END
     if existing_movie:
-        await update.message.reply_text(
-            f"⚠️ Bu fayl allaqachon bazada bor.\nKod: {existing_movie['code']}\nNom: {existing_movie['nom']}"
-        )
+        await update.message.reply_text(f"⚠️ Bu fayl allaqachon bazada bor.\nKod: {existing_movie['code']}\nNom: {existing_movie['nom']}")
         return ConversationHandler.END
     try:
         last_code, next_code = get_last_and_next_movie_code()
@@ -2464,12 +2327,10 @@ async def jild_get_codes(update, context):
     value = update.message.text.strip()
     d = context.user_data
     current_codes = set(d.get("jild_codes", []))
-
     if value == JILD_CLEAR_TEXT:
         d["jild_codes"] = []
         await update.message.reply_text("Kodlar tozalandi.", reply_markup=get_jild_codes_keyboard())
         return JILD_CODES
-
     if value == JILD_FINISH_TEXT:
         if not current_codes:
             await update.message.reply_text("Hali birorta kod kiritilmadi.", reply_markup=get_jild_codes_keyboard())
@@ -2477,7 +2338,6 @@ async def jild_get_codes(update, context):
         d["jild_codes"] = sort_codes_for_folder(list(current_codes))
         await update.message.reply_text("Endi jild nomini yozing:", reply_markup=ReplyKeyboardRemove())
         return JILD_NAME
-
     parsed_codes, invalid_tokens = parse_codes_input(value)
     if not parsed_codes and invalid_tokens:
         await update.message.reply_text(f"Noto'g'ri: {', '.join(invalid_tokens)}", reply_markup=get_jild_codes_keyboard())
@@ -2485,18 +2345,15 @@ async def jild_get_codes(update, context):
     if not parsed_codes:
         await update.message.reply_text("Kodlarni kiriting.", reply_markup=get_jild_codes_keyboard())
         return JILD_CODES
-
     try:
         existing_codes = set(get_existing_movie_codes(parsed_codes))
     except Exception:
         await reply_service_unavailable(update)
         return ConversationHandler.END
-
     missing_codes = [c for c in parsed_codes if c not in existing_codes]
     new_codes = [c for c in parsed_codes if c in existing_codes and c not in current_codes]
     current_codes.update(existing_codes)
     d["jild_codes"] = sort_codes_for_folder(list(current_codes))
-
     lines = [f"✅ Qo'shildi: {len(new_codes)} ta", f"Jami: {len(d['jild_codes'])} ta", f"Ro'yxat: {format_codes_for_text(d['jild_codes'])}"]
     if missing_codes:
         lines.append(f"⚠️ Topilmagan: {', '.join(missing_codes)}")
@@ -2791,12 +2648,28 @@ async def admin_channels_stat(update, context):
 
 
 # ===================== CHECK_SUBSCRIPTION CALLBACK — TO'G'RILANGAN =====================
-
+async def handle_check_subscription_callback(update, context):
     remember_user(update)
     query = update.callback_query
     user_id = update.effective_user.id
-    await query.answer("✅ Tekshirildi!")
-    _subscription_cache[user_id] = (time.time(), True, [])
+    await query.answer("⏳ Tekshirilmoqda...")
+
+    # Keshni tozalab qayta tekshirish
+    invalidate_subscription_cache(user_id)
+
+    try:
+        is_subscribed, not_subscribed = await check_user_subscribed(context.bot, user_id)
+    except Exception:
+        is_subscribed, not_subscribed = True, []
+
+    if not is_subscribed:
+        try:
+            await query.message.edit_reply_markup(reply_markup=get_subscribe_keyboard(not_subscribed))
+        except Exception:
+            pass
+        await query.answer("❌ Hali obuna bo'lmadingiz!", show_alert=True)
+        return
+
     try:
         await query.message.edit_reply_markup(reply_markup=None)
     except Exception:
@@ -2818,7 +2691,6 @@ async def handle_channel_join_update(update, context):
     if not was_member and is_member:
         channel_id = update.chat_member.chat.id
         increment_channel_join_count(channel_id)
-        # Kanal qo'shilganda foydalanuvchi cache ni tozalash
         user_id = update.chat_member.from_user.id if update.chat_member.from_user else None
         if user_id:
             invalidate_subscription_cache(user_id)
@@ -2967,10 +2839,8 @@ async def admin_top_movies(update, context):
 async def bulk_upload_start(update, context):
     if update.message.from_user.id != ADMIN_ID:
         return ConversationHandler.END
-
     context.user_data["bulk_entries"] = []
     context.user_data["bulk_awaiting_name"] = False
-
     await update.message.reply_text(
         "🎬 <b>Ommaviy yuklash rejimi yoqildi!</b>\n\n"
         "Videolarni (yoki fayllarni) ketma-ket yuboring.\n"
@@ -2987,7 +2857,6 @@ async def bulk_receive_file(update, context):
     user_id = msg.from_user.id
     if user_id != ADMIN_ID:
         return BULK_UPLOAD
-
     if msg.text:
         text = msg.text.strip()
         if text == "✅ Jildni saqlash":
@@ -2997,12 +2866,8 @@ async def bulk_receive_file(update, context):
             context.user_data.pop("bulk_awaiting_name", None)
             await msg.reply_text("❌ Ommaviy yuklash bekor qilindi.", reply_markup=get_admin_menu_keyboard())
             return ConversationHandler.END
-        await msg.reply_text(
-            "Video yoki fayl yuboring. Tugatish uchun ✅ Jildni saqlash tugmasini bosing.",
-            reply_markup=get_bulk_upload_keyboard(),
-        )
+        await msg.reply_text("Video yoki fayl yuboring. Tugatish uchun ✅ Jildni saqlash tugmasini bosing.", reply_markup=get_bulk_upload_keyboard())
         return BULK_UPLOAD
-
     if msg.video:
         file_id = msg.video.file_id
         file_type = "video"
@@ -3015,19 +2880,16 @@ async def bulk_receive_file(update, context):
     else:
         await msg.reply_text("⚠️ Faqat video yoki fayl yuboring.", reply_markup=get_bulk_upload_keyboard())
         return BULK_UPLOAD
-
     try:
         existing = get_movie_by_file_id(file_id)
     except Exception:
         existing = None
-
     if existing:
         await msg.reply_text(
             f"⚠️ Bu fayl allaqachon bazada bor (Kod: {existing['code']}, Nom: {existing['nom']}).\nO'tkazib yuborildi.",
             reply_markup=get_bulk_upload_keyboard(),
         )
         return BULK_UPLOAD
-
     entries: list = context.user_data.setdefault("bulk_entries", [])
     entry = {
         "file_id": file_id,
@@ -3039,7 +2901,6 @@ async def bulk_receive_file(update, context):
     }
     entries.append(entry)
     count = len(entries)
-
     await msg.reply_text(
         f"✅ {count}-qism qabul qilindi!\nJami: {count} ta video\n\nDavom eting yoki ✅ Jildni saqlash tugmasini bosing.",
         reply_markup=get_bulk_upload_keyboard(),
@@ -3052,7 +2913,6 @@ async def bulk_finish(update, context):
     if not entries:
         await update.message.reply_text("⚠️ Hali birorta video yuborilmadi.", reply_markup=get_bulk_upload_keyboard())
         return BULK_UPLOAD
-
     await update.message.reply_text(
         f"📂 {len(entries)} ta video qabul qilindi.\n\nJild nomini yozing (masalan: <b>Avengers To'plami</b>):",
         parse_mode="HTML",
@@ -3064,31 +2924,25 @@ async def bulk_finish(update, context):
 
 async def bulk_save_with_name(update, context):
     folder_name = update.message.text.strip()
-
     if not folder_name or folder_name in ("❌ Bekor qilish", "/cancel"):
         context.user_data["bulk_entries"] = []
         context.user_data.pop("bulk_awaiting_name", None)
         await update.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
         return ConversationHandler.END
-
     entries: list = context.user_data.get("bulk_entries", [])
     if not entries:
         await update.message.reply_text("Xato: videolar topilmadi.", reply_markup=get_admin_menu_keyboard())
         return ConversationHandler.END
-
     for i, entry in enumerate(entries, start=1):
         entry["nom"] = f"{folder_name} {i}-qism"
-
     try:
         folder_code = save_bulk_movies_and_folder(entries, folder_name)
     except Exception as exc:
         logger.exception("Ommaviy saqlashda xato")
         await update.message.reply_text(f"❌ Xato yuz berdi: {exc}", reply_markup=get_admin_menu_keyboard())
         return ConversationHandler.END
-
     context.user_data.pop("bulk_entries", None)
     context.user_data.pop("bulk_awaiting_name", None)
-
     await update.message.reply_text(
         f"✅ <b>Jild saqlandi!</b>\n\n"
         f"📂 Jild nomi: <b>{folder_name}</b>\n"
@@ -3108,14 +2962,12 @@ async def bulk_dispatch(update, context):
     return await bulk_receive_file(update, context)
 
 
-# ===================== ASOSIY MESSAGE HANDLER — TO'G'RILANGAN =====================
 async def handle_message(update, context):
     remember_user(update)
     user_id = update.message.from_user.id
     text = update.message.text.strip()
 
     if user_id != ADMIN_ID:
-        # Menyu tugmalari — obunasiz ham ishlaydi
         if text == USER_BTN_REKLAMA:
             await handle_user_reklama(update, context)
             return
@@ -3134,18 +2986,14 @@ async def handle_message(update, context):
         if text == USER_BTN_ALOQA:
             await handle_user_aloqa(update, context)
             return
-
-        # Kino so'rash uchun obuna tekshirish
         try:
             is_subscribed, not_subscribed = await check_user_subscribed(context.bot, user_id)
         except Exception:
             is_subscribed, not_subscribed = True, []
-
         if not is_subscribed:
             await send_subscribe_required_message(update.message, not_subscribed)
             return
 
-    # Kod bo'yicha kino qidirish
     if text.isdigit():
         code = text
         try:
