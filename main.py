@@ -699,11 +699,9 @@ async def _check_single_channel(bot, user_id: int, ch: dict):
         ]):
             return True
         logger.warning(f"Kanal tekshirishda xato (channel_id={ch.get('channel_id')}): {e}")
-        return False
-        logger.warning(f"Kanal tekshirishda xato (channel_id={ch.get('channel_id')}): {e}")
         return True
 
-
+    
 def invalidate_subscription_cache(user_id: int):
     _subscription_cache.pop(user_id, None)
 
