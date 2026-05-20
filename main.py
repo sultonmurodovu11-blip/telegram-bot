@@ -69,7 +69,7 @@ PyMongoError = Exception
 # ===================== SUBSCRIPTION CACHE =====================
 # TTL oshirildi: 30 soniya (avval 2 soniya edi — juda qisqa)
 _subscription_cache: dict[int, tuple[float, bool, list]] = {}
-SUBSCRIPTION_CACHE_TTL = 30
+SUBSCRIPTION_CACHE_TTL = 5
 
 
 def ensure_telegram_imports():
@@ -2847,17 +2847,12 @@ async def handle_check_subscription_callback(update, context):
 
     await query.answer("⏳ Tekshirilmoqda...")
 
-    # Cache ni o'chirish — yangi tekshiruv majburlash
     invalidate_subscription_cache(user_id)
+    await asyncio.sleep(2)
 
-    # Telegram ga o'zgarish qayta ishlashi uchun kutish
-    await asyncio.sleep(1)
-
-    # Qayta tekshirish
     try:
         is_subscribed, not_subscribed = await check_user_subscribed(context.bot, user_id)
     except Exception:
-        # Xato bo'lsa — ruxsat berish (bloklmaylik)
         is_subscribed, not_subscribed = True, []
 
     if is_subscribed:
@@ -2872,17 +2867,9 @@ async def handle_check_subscription_callback(update, context):
             reply_markup=get_user_menu_keyboard(),
         )
     else:
-        # Hali obuna bo'lmagan kanallar bor
         try:
             await query.message.edit_reply_markup(
                 reply_markup=get_subscribe_keyboard(not_subscribed)
-            )
-        except Exception:
-            pass
-        try:
-            await query.answer(
-                "⚠️ Hali obuna bo'lmagan kanallar bor!",
-                show_alert=True
             )
         except Exception:
             pass
