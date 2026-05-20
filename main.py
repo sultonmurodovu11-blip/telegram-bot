@@ -2950,7 +2950,7 @@ async def handle_check_subscription_callback(update, context):
     user_id = update.effective_user.id
 
     invalidate_subscription_cache(user_id)
-    await asyncio.sleep(2)
+    await asyncio.sleep(5)
 
     is_subscribed, not_subscribed = await check_user_subscribed(context.bot, user_id)
     if is_subscribed:
