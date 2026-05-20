@@ -626,49 +626,21 @@ def increment_user_view_count(user_id):
 # ===================== KANAL SUBSCRIPTION — TO'G'RILANGAN =====================
 
 async def check_user_subscribed(bot, user_id: int):
-    """
-    Foydalanuvchi barcha majburiy kanallarga obuna bo'lganini tekshiradi.
-    Cache TTL = 30 soniya.
-    Xato bo'lsa — o'tkazib yuboradi (True qaytaradi), foydalanuvchini bloklmaydi.
-    """
     global _subscription_cache
     now = time.time()
-
-    # Cache tekshirish
     if user_id in _subscription_cache:
         cached_time, cached_result, cached_not_sub = _subscription_cache[user_id]
         if now - cached_time < SUBSCRIPTION_CACHE_TTL:
             return cached_result, cached_not_sub
-
-    # DB dan kanallarni olish
     try:
         channels = get_all_required_channels()
     except Exception:
-        # DB xato — foydalanuvchini o'tkazib yuborish
         return True, []
-
-    # Kanal yo'q — hammaga ruxsat
     if not channels:
         _subscription_cache[user_id] = (now, True, [])
         return True, []
-
-    not_subscribed = []
-
-    # Har bir kanalni parallel tekshirish
-    tasks = [_check_single_channel(bot, user_id, ch) for ch in channels]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    for ch, result in zip(channels, results):
-        if isinstance(result, Exception):
-            # Xato bo'lsa — bu kanalni o'tkazib yuborish (bloklmaylik)
-            logger.warning(f"Kanal tekshirishda xato: {result}")
-        elif result is False:
-            not_subscribed.append(ch)
-
-    is_ok = len(not_subscribed) == 0
-    _subscription_cache[user_id] = (now, is_ok, not_subscribed)
-    return is_ok, not_subscribed
-
+    _subscription_cache[user_id] = (now, False, channels)
+    return False, channels
 
 async def _check_single_channel(bot, user_id: int, ch: dict):
     try:
