@@ -21,7 +21,7 @@ DEFAULT_INSTAGRAM_URL = "https://www.instagram.com/kinotop.bot/"
 INSTAGRAM_CHANNEL_URL = os.environ.get("INSTAGRAM_CHANNEL_URL", "https://www.instagram.com/kinoplay_uzz?igsh=MTd5am0xbG40ZzZ0Zg%3D%3D&utm_source=qr").strip() or DEFAULT_INSTAGRAM_URL
 
 VERIFICATION_BOT_URL = os.environ.get("VERIFICATION_BOT_URL", "").strip()
-VERIFICATION_WAIT_SECONDS = 15
+VERIFICATION_WAIT_SECONDS = 2
 
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "@Ulugbeck_dev").strip()
 ADMIN_PHONE = os.environ.get("ADMIN_PHONE", "+998941444654").strip()
@@ -68,7 +68,7 @@ PyMongoError = Exception
 
 # ===================== SUBSCRIPTION CACHE =====================
 _subscription_cache: dict[int, tuple[float, bool, list]] = {}
-SUBSCRIPTION_CACHE_TTL = 15
+SUBSCRIPTION_CACHE_TTL = 2
 
 
 def ensure_telegram_imports():
