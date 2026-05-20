@@ -2948,31 +2948,40 @@ async def admin_channels_stat(update, context):
 async def handle_check_subscription_callback(update, context):
     remember_user(update)
     query = update.callback_query
-    await query.answer()
     user_id = update.effective_user.id
+
+    await query.answer("⏳ Tekshirilmoqda...")
 
     invalidate_subscription_cache(user_id)
     await asyncio.sleep(3)
 
     is_subscribed, not_subscribed = await check_user_subscribed(context.bot, user_id)
+
     if is_subscribed:
-        await query.message.edit_reply_markup(reply_markup=None)
+        try:
+            await query.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
         await query.message.reply_text(
             "✅ Rahmat! Obuna tasdiqlandi.\n\nEndi kino kodini yuboring yoki <b>🔍 Kino qidirish</b> tugmasini bosing.",
             parse_mode="HTML",
             reply_markup=get_user_menu_keyboard(),
         )
     else:
+        not_sub_ids = {ch.get("channel_id") for ch in not_subscribed}
         try:
             await query.message.edit_reply_markup(
                 reply_markup=get_subscribe_keyboard(not_subscribed)
             )
         except Exception:
             pass
-        await query.answer(
-            "⚠️ Siz hali barcha kanallarga obuna bo'lmadingiz!",
-            show_alert=True
-        )
+        try:
+            await query.answer(
+                "⚠️ Hali obuna bo'lmagan kanallar bor!",
+                show_alert=True
+            )
+        except Exception:
+            pass
 
 
 async def handle_channel_join_update(update, context):
