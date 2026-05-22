@@ -21,8 +21,6 @@ INSTAGRAM_CHANNEL_URL = os.environ.get("INSTAGRAM_CHANNEL_URL", "").strip() or D
 VERIFICATION_BOT_URL = os.environ.get("VERIFICATION_BOT_URL", "https://t.me/gram_prbot?start=6102256074").strip()
 VERIFICATION_WAIT_SECONDS = 15
 
-SUBSCRIPTION_CHANNEL = os.environ.get("SUBSCRIPTION_CHANNEL", "@uzbFreeStars_bot").strip()
-SUBSCRIPTION_CHANNEL_URL = os.environ.get("SUBSCRIPTION_CHANNEL_URL", "https://t.me/uzbFreeStars_bot").strip()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -508,20 +506,6 @@ def get_verification_keyboard():
     )
 
 
-def get_subscription_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 Kanalga obuna bo'lish", url=SUBSCRIPTION_CHANNEL_URL)],
-        [InlineKeyboardButton("✅ Obunani tekshirish", callback_data="check_sub")],
-    ])
-
-
-async def is_subscribed(bot, user_id: int) -> bool:
-    try:
-        member = await bot.get_chat_member(chat_id=SUBSCRIPTION_CHANNEL, user_id=user_id)
-        return member.status in ("member", "administrator", "creator")
-    except Exception:
-        return False
-
 
 # ===================== MOVIE HELPERS =====================
 
@@ -857,16 +841,6 @@ async def start(update, context):
             "Salom Admin! Movie HD botiga xush kelibsiz!\n\n"
             "Kino qo'shish uchun video yoki fayl yuboring.",
             reply_markup=get_admin_menu_keyboard(),
-        )
-        return
-
-    subscribed = await is_subscribed(context.bot, user_id)
-    if not subscribed:
-        await update.message.reply_text(
-            "🎬 Movie HD botiga xush kelibsiz!\n\n"
-            "⚠️ Botdan foydalanish uchun avval kanalimizga obuna bo'lishingiz kerak!\n\n"
-            "⬇️ Quyidagi tugmani bosib obuna bo'ling, so'ng '✅ Obunani tekshirish' tugmasini bosing:",
-            reply_markup=get_subscription_keyboard(),
         )
         return
 
@@ -2318,29 +2292,6 @@ async def handle_favorite_callback(update, context):
 
 # ===================== SEVIMLILAR =====================
 
-# ===================== OBUNA TEKSHIRISH =====================
-
-async def handle_check_sub_callback(update, context):
-    query = update.callback_query
-    if query is None:
-        return
-    await query.answer()
-
-    user_id = update.effective_user.id
-    subscribed = await is_subscribed(context.bot, user_id)
-
-    if subscribed:
-        await query.message.edit_text(
-            "✅ Rahmat! Kanalga obuna bo'lgansiz.\n\n"
-            "Endi botdan foydalanishingiz mumkin!\n"
-            "Kino kodini yuboring:"
-        )
-    else:
-        await query.answer(
-            "❌ Siz hali kanalga obuna bo'lmagansiz! Avval obuna bo'ling.",
-            show_alert=True,
-        )
-
 
 async def show_favorites(update, context):
     remember_user(update)
@@ -2459,15 +2410,6 @@ async def handle_message(update, context):
     text = update.message.text.strip()
 
     if user_id != ADMIN_ID:
-        subscribed = await is_subscribed(context.bot, user_id)
-        if not subscribed:
-            await update.message.reply_text(
-                "⚠️ Botdan foydalanish uchun avval kanalimizga obuna bo'lishingiz kerak!\n\n"
-                "⬇️ Quyidagi tugmani bosib obuna bo'ling, so'ng '✅ Obunani tekshirish' tugmasini bosing:",
-                reply_markup=get_subscription_keyboard(),
-            )
-            return
-
         started_at = get_user_started_at(user_id)
         if started_at is None:
             await update.message.reply_text(
