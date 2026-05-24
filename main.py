@@ -436,6 +436,31 @@ def get_all_user_ids():
     return result
 
 
+def get_user_profile(user_id):
+    try:
+        return run_users_db(lambda col: col.find_one(
+            {"user_id": user_id},
+            {"_id": 0, "first_name": 1, "last_name": 1, "username": 1, "first_seen_at": 1, "started_at": 1}
+        ))
+    except Exception:
+        return None
+
+
+def get_latest_movies(limit=10):
+    def operation(col):
+        return list(col.find({}, {"_id": 0, "code": 1, "nom": 1}).sort("_id", -1).limit(limit))
+    return run_db(operation)
+
+
+def search_movies_by_name(query):
+    def operation(col):
+        return list(col.find(
+            {"nom": {"$regex": query, "$options": "i"}},
+            {"_id": 0, "code": 1, "nom": 1}
+        ).limit(10))
+    return run_db(operation)
+
+
 # ===================== SEVIMLILAR =====================
 
 def add_to_favorites(user_id, code):
@@ -602,6 +627,7 @@ async def send_folder_parts_prompt(target_message, folder_data, movies):
 def track_user(user):
     if user is None:
         return
+    now = int(time.time())
     run_users_db(
         lambda col: col.update_one(
             {"user_id": user.id},
@@ -612,8 +638,9 @@ def track_user(user):
                     "first_name": user.first_name or "",
                     "last_name": user.last_name or "",
                     "is_admin": user.id == ADMIN_ID,
-                    "last_seen_at": int(time.time()),
-                }
+                    "last_seen_at": now,
+                },
+                "$setOnInsert": {"first_seen_at": now},
             },
             upsert=True,
         )
@@ -705,6 +732,18 @@ def get_kod_suggestion_keyboard(next_code):
         [[next_code, KEEP_PREVIOUS_TEXT]],
         resize_keyboard=True,
         one_time_keyboard=True,
+    )
+
+
+def get_user_menu_keyboard():
+    return ReplyKeyboardMarkup(
+        [
+            ["🔍 Kino qidirish", "🎬 Yangi filmlar"],
+            ["❤️ Sevimlilar", "👤 Profil"],
+            ["📞 Aloqa", "💰 Reklama narxlari"],
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=False,
     )
 
 
@@ -842,20 +881,10 @@ async def start(update, context):
         )
         return
 
-    try:
-        mark_user_started(user_id)
-    except Exception:
-        logger.exception("Foydalanuvchi started_at ni saqlashda xato")
-
     await update.message.reply_text(
         "🎬 Salom! Movie HD botiga xush kelibsiz!\n\n"
-        "✅ Botdan foydalanish uchun quyidagi botga o'ting va /start bosing:\n\n"
-        "⬇️ Tugmani bosing va start bosing:",
-        reply_markup=get_verification_keyboard(),
-    )
-    await update.message.reply_text(
-        "⏳ Start bosgandan so'ng 10 soniya kuting va qayta urining.\n\n"
-        "✅ Shundan so'ng bu yerga kino kodini yuboring!"
+        "✅ Kino kodini yuboring va filmni oling!",
+        reply_markup=get_user_menu_keyboard(),
     )
 
 
@@ -2228,7 +2257,6 @@ async def handle_favorite_callback(update, context):
     if query is None:
         return
 
-    await query.answer()
     user_id = update.effective_user.id
     code = query.data[len("fav:"):]
 
@@ -2304,6 +2332,109 @@ async def show_favorites(update, context):
         nom = code_to_nom.get(code, "Noma'lum")
         lines.append(f"{i}. {nom}  |  Kod: {code}")
     lines.append("\nKino olish uchun kodini yuboring.")
+    await update.message.reply_text("\n".join(lines))
+
+
+# ===================== USER MENU HANDLERS =====================
+
+async def handle_profil(update, context):
+    remember_user(update)
+    user = update.effective_user
+    name = user.first_name or ""
+    if user.last_name:
+        name += f" {user.last_name}"
+
+    try:
+        profile = get_user_profile(user.id)
+    except Exception:
+        profile = None
+
+    first_seen = None
+    if profile:
+        first_seen = profile.get("first_seen_at") or profile.get("started_at")
+
+    if first_seen:
+        from datetime import datetime
+        date_str = datetime.fromtimestamp(first_seen).strftime("%d.%m.%Y")
+    else:
+        date_str = "Noma'lum"
+
+    username = f"@{user.username}" if user.username else "Yo'q"
+    await update.message.reply_text(
+        f"👤 Profil\n\n"
+        f"Ism: {name}\n"
+        f"Username: {username}\n"
+        f"ID: {user.id}\n"
+        f"Botga kirgan sana: {date_str}"
+    )
+
+
+async def handle_yangi_filmlar(update, context):
+    try:
+        movies = get_latest_movies(10)
+    except Exception:
+        await reply_service_unavailable(update)
+        return
+
+    if not movies:
+        await update.message.reply_text("Hali kinolar yo'q.")
+        return
+
+    lines = ["🎬 Oxirgi 10 ta kino:\n"]
+    for i, movie in enumerate(movies, start=1):
+        lines.append(f"{i}. {movie.get('nom', '-')}  |  Kod: {movie.get('code', '-')}")
+    lines.append("\nKino kodini yuboring.")
+    await update.message.reply_text("\n".join(lines))
+
+
+async def handle_aloqa(update, context):
+    await update.message.reply_text(
+        "📞 Admin bilan bog'lanish:\n\n"
+        "@Ulugbeck_dev"
+    )
+
+
+async def handle_reklama(update, context):
+    await update.message.reply_text(
+        "Assalomu alaykum 👋\n\n"
+        "Reklama narxlari 💰\n\n"
+        "Telegram kanallar va guruhlar uchun :\n"
+        "1000 ta obunachi — 100 ming 💸\n"
+        "3000 ta obunachi — 280 ming 💸\n"
+        "5000 ta obunachi — 450 ming 💸\n\n"
+        "Instagram uchun 🌐:\n"
+        "1000 ta obunachi — 200 ming 💸\n"
+        "2000 ta obunachi — 380 ming 💸\n"
+        "3000 ta obunachi — 550 ming 💸\n\n"
+        "YOUTUBE uchun 📲:\n"
+        "1000 ta obunachi — 250 ming 💸\n"
+        "2000 ta obunachi — 450 ming\n\n"
+        "100% jonli obunachilar (Uzb obunachilar)\n"
+        "Kanalga qarab narxlar o'zgarishi mumkin ⚙️\n\n"
+        "Zayafka kanal ham qilib beramiz 🛠 10K 600 ming💸\n\n"
+        "Narxlar bilan tanishib keyin adminga yozing 📩\n\n"
+        "Admin : @Ulugbeck_dev"
+    )
+
+
+async def handle_kino_search(update, context, query):
+    if len(query) < 2:
+        await update.message.reply_text("Kamida 2 ta harf yozing.")
+        return
+    try:
+        movies = search_movies_by_name(query)
+    except Exception:
+        await reply_service_unavailable(update)
+        return
+
+    if not movies:
+        await update.message.reply_text(f"❌ '{query}' bo'yicha kino topilmadi.")
+        return
+
+    lines = [f"🔍 '{query}' bo'yicha natijalar ({len(movies)} ta):\n"]
+    for movie in movies:
+        lines.append(f"• {movie.get('nom', '-')}  |  Kod: {movie.get('code', '-')}")
+    lines.append("\nKino kodini yuboring.")
     await update.message.reply_text("\n".join(lines))
 
 
@@ -2384,29 +2515,28 @@ async def handle_message(update, context):
     user_id = update.message.from_user.id
     text = update.message.text.strip()
 
-    if user_id != ADMIN_ID:
-        started_at = get_user_started_at(user_id)
-        if started_at is None:
-            await update.message.reply_text(
-                "⚠️ Botdan foydalanish uchun avval quyidagi botga o'ting va /start bosing:\n\n"
-                "⬇️ Tugmani bosing:",
-                reply_markup=get_verification_keyboard(),
-            )
-            await update.message.reply_text(
-                "⏳ Start bosgandan so'ng 10 soniya kuting va qayta yuboring."
-            )
-            return
-
-        elapsed = int(time.time()) - started_at
-        if elapsed < VERIFICATION_WAIT_SECONDS:
-            remaining = VERIFICATION_WAIT_SECONDS - elapsed
-            await update.message.reply_text(
-                f"⏳ Iltimos, yana {remaining} soniya kuting va qayta yuboring."
-            )
-            return
+    if context.user_data.get("awaiting_search"):
+        context.user_data.pop("awaiting_search")
+        await handle_kino_search(update, context, text)
+        return
 
     if not text.isdigit():
-        await update.message.reply_text("Kino kodini yozing.")
+        tl = text.lower()
+        if "profil" in tl:
+            await handle_profil(update, context)
+        elif "qidirish" in tl:
+            context.user_data["awaiting_search"] = True
+            await update.message.reply_text("🔍 Kino nomini yozing:")
+        elif "yangi filmlar" in tl:
+            await handle_yangi_filmlar(update, context)
+        elif "aloqa" in tl:
+            await handle_aloqa(update, context)
+        elif "sevimlilar" in tl:
+            await show_favorites(update, context)
+        elif "reklama" in tl:
+            await handle_reklama(update, context)
+        else:
+            await update.message.reply_text("Kino kodini yozing.", reply_markup=ReplyKeyboardRemove())
         return
 
     code = text
