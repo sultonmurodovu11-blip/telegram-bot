@@ -1,2634 +1,3182 @@
-
-from __future__ import annotations
-
 import asyncio
-import importlib
+import json
 import logging
 import os
-import time
-from typing import TYPE_CHECKING
+import secrets
+from datetime import datetime, timezone
+import pytz
 
-try:
-    from keep_alive import keep_alive, set_health_state
-except ImportError:
-    from .keep_alive import keep_alive, set_health_state
+from aiohttp import web
+from typing import Callable, Dict, Any, Awaitable
+from aiogram import Bot, Dispatcher, F, Router, BaseMiddleware
+from aiogram.filters import CommandStart, Command
+from aiogram.types import (
+    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+    ChatJoinRequest, TelegramObject,
+)
+from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramNotFound, TelegramBadRequest
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "6102256074"))
-DEFAULT_INSTAGRAM_URL = "https://www.instagram.com/kinotop.bot/"
-INSTAGRAM_CHANNEL_URL = os.environ.get("INSTAGRAM_CHANNEL_URL", "").strip() or DEFAULT_INSTAGRAM_URL
+from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
+from bson import ObjectId
 
-VERIFICATION_BOT_URL = os.environ.get("VERIFICATION_BOT_URL", "https://t.me/gram_prbot?start=6102256074").strip()
-VERIFICATION_WAIT_SECONDS = 15
+# ===================== SOZLAMALAR =====================
+BOT_TOKEN     = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN")
+ADMIN_ID      = int(os.environ.get("ADMIN_ID", "6102256074"))
+MONGO_URL     = os.environ.get("MONGO_URL", "mongodb+srv://user:pass@cluster.mongodb.net/starsbot")
+SUPPORT_GROUP = os.environ.get("SUPPORT_GROUP", "https://t.me/FreeStarsbotInfo")
+TIMEZONE      = pytz.timezone("Asia/Tashkent")
+DB_NAME       = os.environ.get("DB_NAME", "starsbot")
 
+MIN_REFERRALS_FOR_GIFT = 3  # default, DB dan o'qiladi
+# ======================================================
+
+
+def ensure_utc(dt: datetime) -> datetime:
+    """MongoDB dan kelgan naive datetime larni UTC ga o'tkazadi."""
+    if dt is None:
+        return datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s:%(name)s:%(message)s",
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger(__name__)
 
-if TYPE_CHECKING:
-    from telegram import Update
-    from telegram.ext import ContextTypes
+# ===================== MongoDB =====================
+client = AsyncIOMotorClient(
+    MONGO_URL,
+    serverSelectionTimeoutMS=10000,
+    connectTimeoutMS=10000,
+    socketTimeoutMS=10000,
+)
+mdb = client[DB_NAME]
 
-ApplicationBuilder = None
-CallbackQueryHandler = None
-CommandHandler = None
-ContextTypes = None
-ConversationHandler = None
-MessageHandler = None
-filters = None
-InlineKeyboardButton = None
-InlineKeyboardMarkup = None
-ReplyKeyboardMarkup = None
-ReplyKeyboardRemove = None
-MongoClient = None
-PyMongoError = Exception
-
-
-def ensure_telegram_imports():
-    global ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes
-    global ConversationHandler, MessageHandler, filters
-    global InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, ReplyKeyboardRemove
-    if ApplicationBuilder is not None:
-        return
-
-    telegram = importlib.import_module("telegram")
-    telegram_ext = importlib.import_module("telegram.ext")
-    InlineKeyboardButton = telegram.InlineKeyboardButton
-    InlineKeyboardMarkup = telegram.InlineKeyboardMarkup
-    ReplyKeyboardMarkup = telegram.ReplyKeyboardMarkup
-    ReplyKeyboardRemove = telegram.ReplyKeyboardRemove
-    ApplicationBuilder = telegram_ext.ApplicationBuilder
-    CallbackQueryHandler = telegram_ext.CallbackQueryHandler
-    CommandHandler = telegram_ext.CommandHandler
-    ContextTypes = telegram_ext.ContextTypes
-    ConversationHandler = telegram_ext.ConversationHandler
-    MessageHandler = telegram_ext.MessageHandler
-    filters = telegram_ext.filters
+users            = mdb["users"]
+channels         = mdb["channels"]
+settings_col     = mdb["settings"]
+transactions     = mdb["transactions"]
+orders           = mdb["orders"]
+admin_logs       = mdb["admin_logs"]
+referral_hourly   = mdb["referral_hourly"]
+referral_minute   = mdb["referral_minute"]
+support_cooldown  = mdb["support_cooldown"]
+channel_bonus     = mdb["user_channel_bonus"]
+join_requests_col = mdb["join_requests"]
+exchange_orders   = mdb["exchange_orders"]
+transfers_col     = mdb["transfers"]
+zayafka_orders    = mdb["zayafka_orders"]
 
 
-def ensure_pymongo_imports():
-    global MongoClient, PyMongoError
-    if MongoClient is not None and PyMongoError is not Exception:
-        return
+async def init_db():
+    try:
+        await client.admin.command("ping")
+        logger.info("✅ MongoDB ulanishi tasdiqlandi!")
+    except Exception as e:
+        logger.critical(f"❌ MongoDB ulanishda xato: {e}")
+        raise
 
-    pymongo = importlib.import_module("pymongo")
-    pymongo_errors = importlib.import_module("pymongo.errors")
-    MongoClient = pymongo.MongoClient
-    PyMongoError = pymongo_errors.PyMongoError
+    await settings_col.update_one(
+        {"key": "referral_stars"},
+        {"$setOnInsert": {"key": "referral_stars", "value": "0.25"}},
+        upsert=True
+    )
+    await settings_col.update_one(
+        {"key": "subscribe_stars"},
+        {"$setOnInsert": {"key": "subscribe_stars", "value": "0.10"}},
+        upsert=True
+    )
+    await settings_col.update_one(
+        {"key": "min_referrals"},
+        {"$setOnInsert": {"key": "min_referrals", "value": "3"}},
+        upsert=True
+    )
+    _pubg_default = json.dumps([[15,5],[30,10],[60,25],[120,50],[240,100]])
+    await settings_col.update_one(
+        {"key": "pubg_variants"},
+        {"$setOnInsert": {"key": "pubg_variants", "value": _pubg_default}},
+        upsert=True
+    )
+
+    await users.create_index("user_id", unique=True)
+    await channels.create_index("channel_id", unique=True)
+    await transactions.create_index("user_id")
+    await transactions.create_index("created_at")
+    await orders.create_index("status")
+    await orders.create_index("created_at")
+    await channel_bonus.create_index(
+        [("user_id", 1), ("channel_id", 1)], unique=True
+    )
+    await referral_hourly.create_index(
+        "created_at",
+        expireAfterSeconds=86400
+    )
+    await referral_minute.create_index(
+        "created_at",
+        expireAfterSeconds=60
+    )
+    await users.create_index("is_banned")
+    await support_cooldown.create_index(
+        "last_sent_at",
+        expireAfterSeconds=7200
+    )
+    await join_requests_col.create_index(
+        [("user_id", 1), ("channel_id", 1)], unique=True
+    )
+    await exchange_orders.create_index("user_id")
+    await exchange_orders.create_index("status")
+    await exchange_orders.create_index("created_at")
+    await transfers_col.create_index("token", unique=True)
+    await transfers_col.create_index("from_user_id")
+    await zayafka_orders.create_index("user_id")
+    await zayafka_orders.create_index("status")
+    await zayafka_orders.create_index("created_at")
+    logger.info("✅ Indekslar tayyor!")
 
 
-MONGO_URL = os.environ.get("MONGO_URL", "").strip()
-client = None
-db = None
-movies_col = None
-series_col = None
-folders_col = None
-users_col = None
-SERVICE_UNAVAILABLE_TEXT = "Serverda vaqtincha muammo bor. Keyinroq yana urinib ko'ring."
-DEFAULT_SIFAT = os.environ.get("DEFAULT_SIFAT", "720p").strip() or "720p"
-DEFAULT_TIL = os.environ.get("DEFAULT_TIL", "O'zbek").strip() or "O'zbek"
-DEFAULT_VAQT = os.environ.get("DEFAULT_VAQT", "-").strip() or "-"
-KEEP_PREVIOUS_TEXT = "♻️ Oldingisini qoldirish"
-CONFIRM_SAVE_TEXT = "✅ Saqlash"
-CONFIRM_CANCEL_TEXT = "❌ Bekor qilish"
-FOLDER_SKIP_TEXT = "❌ Yo'q, oddiy saqlash"
-FOLDER_CREATE_TEXT = "🆕 Yangi jild yaratish"
-FOLDER_ADD_EXISTING_TEXT = "📂 Mavjud jildga qo'shish"
-FOLDER_BACK_TEXT = "🔙 Orqaga"
-JILD_FINISH_TEXT = "✅ Tugatish"
-JILD_CLEAR_TEXT = "🧹 Tozalash"
-DURATION_CONFIRM_TEXT = "✅ Vaqtni tasdiqlash"
-DURATION_BACKSPACE_TEXT = "⌫ O'chirish"
-DURATION_CLEAR_TEXT = "🧹 Tozalash"
-DURATION_ALLOWED_CHARS = set("0123456789:")
-DURATION_MAX_LENGTH = 10
-SERIES_CALLBACK_PREFIX = "series_part:"
+# ===================== YORDAMCHI FUNKSIYALAR =====================
 
-_broadcast_active = False
-_broadcast_status_message_id = None
-_admin_sent_messages = {}  # {ADMIN_ID: [{"msg_id": int, "chat_id": int, "preview": str}]}
+def is_working_hours() -> bool:
+    now = datetime.now(TIMEZONE)
+    return 20 <= now.hour < 24
 
 
-def reset_db_connection():
-    global client, db, movies_col, series_col, folders_col, users_col
-    if client is not None:
+async def get_setting(key: str):
+    doc = await settings_col.find_one({"key": key})
+    return doc["value"] if doc else None
+
+
+async def set_setting(key: str, value):
+    await settings_col.update_one(
+        {"key": key},
+        {"$set": {"value": str(value)}},
+        upsert=True
+    )
+
+
+async def admin_log(admin_id: int, action: str, details: str = ""):
+    await admin_logs.insert_one({
+        "admin_id": admin_id,
+        "action": action,
+        "details": details,
+        "created_at": datetime.now(timezone.utc)
+    })
+
+
+async def get_user(user_id: int):
+    return await users.find_one({"user_id": user_id})
+
+
+async def add_user(user_id: int, username: str, full_name: str, referred_by=None):
+    await users.update_one(
+        {"user_id": user_id},
+        {
+            "$set": {
+                "username": username,
+                "full_name": full_name,
+            },
+            "$setOnInsert": {
+                "user_id": user_id,
+                "balance": 0.0,
+                "referred_by": referred_by,
+                "referral_count": 0,
+                "last_order_time": None,
+                "joined_at": datetime.now(timezone.utc)
+            }
+        },
+        upsert=True
+    )
+
+
+async def add_balance(user_id: int, amount: float, desc: str = ""):
+    await users.update_one(
+        {"user_id": user_id},
+        {"$inc": {"balance": amount}}
+    )
+    await transactions.insert_one({
+        "user_id": user_id,
+        "amount": amount,
+        "type": "credit",
+        "description": desc,
+        "created_at": datetime.now(timezone.utc)
+    })
+
+
+async def deduct_balance(user_id: int, amount: float, desc: str = "") -> bool:
+    result = await users.find_one_and_update(
+        {"user_id": user_id, "balance": {"$gte": amount}},
+        {"$inc": {"balance": -amount}},
+        return_document=ReturnDocument.AFTER
+    )
+    if not result:
+        return False
+    await transactions.insert_one({
+        "user_id": user_id,
+        "amount": amount,
+        "type": "debit",
+        "description": desc,
+        "created_at": datetime.now(timezone.utc)
+    })
+    return True
+
+
+async def get_balance(user_id: int) -> float:
+    user = await users.find_one({"user_id": user_id})
+    return round(user.get("balance", 0), 2) if user else 0.0
+
+
+async def get_channels():
+    return await channels.find().to_list(length=100)
+
+
+async def add_channel(channel_id: str, name: str, link: str):
+    await channels.update_one(
+        {"channel_id": channel_id},
+        {"$set": {
+            "channel_id": channel_id,
+            "channel_name": name,
+            "channel_link": link
+        }},
+        upsert=True
+    )
+
+
+async def remove_channel(channel_id: str):
+    await channels.delete_one({"channel_id": channel_id})
+
+
+async def get_stats():
+    total_users   = await users.count_documents({})
+    bal_agg       = await users.aggregate(
+        [{"$group": {"_id": None, "total": {"$sum": "$balance"}}}]
+    ).to_list(1)
+    total_balance = round(bal_agg[0]["total"], 2) if bal_agg else 0
+    total_credits = await transactions.count_documents({"type": "credit"})
+    total_gifts   = await orders.count_documents({"status": "done"})
+    pending_gifts = await orders.count_documents({"status": "pending"})
+    return total_users, total_balance, total_credits, total_gifts, pending_gifts
+
+
+async def get_all_user_ids():
+    cursor = users.find({}, {"user_id": 1})
+    return [doc["user_id"] async for doc in cursor]
+
+
+async def add_order(user_id, username, full_name, gift_name, gift_emoji, gift_stars):
+    result = await orders.insert_one({
+        "user_id": user_id,
+        "username": username,
+        "full_name": full_name,
+        "gift_name": gift_name,
+        "gift_emoji": gift_emoji,
+        "gift_stars": gift_stars,
+        "status": "pending",
+        "created_at": datetime.now(timezone.utc)
+    })
+    await users.update_one(
+        {"user_id": user_id},
+        {"$set": {"last_order_time": datetime.now(timezone.utc)}}
+    )
+    order_id = str(result.inserted_id)
+    return order_id
+
+
+async def complete_order(order_id: str):
+    await orders.update_one(
+        {"_id": ObjectId(order_id)},
+        {"$set": {"status": "done"}}
+    )
+
+
+async def get_pending_orders():
+    return await orders.find({"status": "pending"}).sort("created_at", 1).to_list(length=100)
+
+
+async def is_banned(user_id: int) -> bool:
+    user = await users.find_one({"user_id": user_id})
+    return bool(user and user.get("is_banned"))
+
+
+async def ban_user(user_id: int, reason: str = ""):
+    await users.update_one(
+        {"user_id": user_id},
+        {"$set": {"is_banned": True, "ban_reason": reason}}
+    )
+    await admin_logs.insert_one({
+        "admin_id": 0,
+        "action": "auto_ban",
+        "details": f"user_id={user_id}, reason={reason}",
+        "created_at": datetime.now(timezone.utc)
+    })
+    logger.warning(f"🚫 User {user_id} banned: {reason}")
+
+
+async def unban_user(user_id: int):
+    await users.update_one(
+        {"user_id": user_id},
+        {"$set": {"is_banned": False, "ban_reason": ""}}
+    )
+
+
+async def check_referral_abuse(referred_by: int) -> bool:
+    # 1 daqiqada 15 dan ortiq referral → ban
+    minute_key = datetime.now(TIMEZONE).strftime("%Y%m%d%H%M")
+    min_doc = await referral_minute.find_one_and_update(
+        {"referrer_id": referred_by, "minute_key": minute_key},
+        {
+            "$inc": {"count": 1},
+            "$setOnInsert": {"created_at": datetime.now(timezone.utc)}
+        },
+        upsert=True,
+        return_document=ReturnDocument.AFTER
+    )
+    if min_doc["count"] > 15:
+        await ban_user(referred_by, "1 daqiqada 15+ referral spam")
         try:
-            client.close()
+            await bot.send_message(
+                ADMIN_ID,
+                f"🚫 <b>Spam aniqlandi!</b>\n\n"
+                f"👤 User: <code>{referred_by}</code>\n"
+                f"⚡ 1 daqiqada <b>{min_doc['count']} ta</b> referral yubordi\n"
+                f"🔒 Avtomatik ban qilindi!",
+                parse_mode="HTML"
+            )
         except Exception:
             pass
-    client = None
-    db = None
-    movies_col = None
-    series_col = None
-    folders_col = None
-    users_col = None
-    set_health_state(db="disconnected")
-
-
-def get_movies_col():
-    global client, db, movies_col, series_col, folders_col, users_col
-    if movies_col is not None:
-        return movies_col
-    ensure_pymongo_imports()
-    if not MONGO_URL:
-        set_health_state(db="error", last_error="MONGO_URL topilmadi")
-        raise RuntimeError("MONGO_URL topilmadi. Environment variable sifatida sozlang.")
-    try:
-        client = MongoClient(
-            MONGO_URL,
-            serverSelectionTimeoutMS=5000,
-            connectTimeoutMS=5000,
-            socketTimeoutMS=5000,
-        )
-        client.admin.command("ping")
-        db = client["moviebot"]
-        movies_col = db["movies"]
-        series_col = db["series_groups"]
-        folders_col = db["movie_folders"]
-        users_col = db["users"]
-        set_health_state(db="connected", last_error="")
-        return movies_col
-    except Exception as exc:
-        reset_db_connection()
-        set_health_state(db="error", last_error=f"MongoDB: {exc}")
-        raise
-
-
-def run_db(operation):
-    col = get_movies_col()
-    try:
-        return operation(col)
-    except PyMongoError as exc:
-        reset_db_connection()
-        set_health_state(db="error", last_error=f"MongoDB: {exc}")
-        raise
-
-
-def get_users_col():
-    global users_col
-    if users_col is not None:
-        return users_col
-    get_movies_col()
-    return users_col
-
-
-def run_users_db(operation):
-    col = get_users_col()
-    try:
-        return operation(col)
-    except PyMongoError as exc:
-        reset_db_connection()
-        set_health_state(db="error", last_error=f"MongoDB: {exc}")
-        raise
-
-
-def get_series_col():
-    global series_col
-    if series_col is not None:
-        return series_col
-    get_movies_col()
-    return series_col
-
-
-def run_series_db(operation):
-    col = get_series_col()
-    try:
-        return operation(col)
-    except PyMongoError as exc:
-        reset_db_connection()
-        set_health_state(db="error", last_error=f"MongoDB: {exc}")
-        raise
-
-
-def get_folders_col():
-    global folders_col
-    if folders_col is not None:
-        return folders_col
-    get_movies_col()
-    return folders_col
-
-
-def run_folders_db(operation):
-    col = get_folders_col()
-    try:
-        return operation(col)
-    except PyMongoError as exc:
-        reset_db_connection()
-        set_health_state(db="error", last_error=f"MongoDB: {exc}")
-        raise
-
-
-def save_movie(code, data):
-    run_db(lambda col: col.update_one({"code": code}, {"$set": {**data, "code": code}}, upsert=True))
-
-
-def delete_movie_db(code):
-    run_db(lambda col: col.delete_one({"code": code}))
-
-
-def movie_exists(code):
-    return run_db(lambda col: col.find_one({"code": code}) is not None)
-
-
-def get_movie_by_file_id(file_id):
-    doc = run_db(lambda col: col.find_one({"file_id": file_id}, {"code": 1, "nom": 1, "_id": 0}))
-    if not doc:
-        return None
-    return {
-        "code": doc.get("code", "-"),
-        "nom": doc.get("nom", "-"),
-    }
-
-
-def get_last_and_next_movie_code():
-    def operation(col):
-        pipeline = [
-            {
-                "$addFields": {
-                    "code_num": {
-                        "$convert": {"input": "$code", "to": "int", "onError": None, "onNull": None}
-                    }
-                }
-            },
-            {
-                "$match": {
-                    "code_num": {
-                        "$ne": None,
-                        "$lt": 1000000
-                    }
-                }
-            },
-            {"$sort": {"_id": -1}},
-            {"$limit": 1},
-        ]
-        latest = next(col.aggregate(pipeline), None)
-        if latest:
-            last_code_num = int(latest["code_num"])
-            return str(last_code_num), str(last_code_num + 1)
-        return "yo'q", "1"
-
-    return run_db(operation)
-
-
-def get_movie(code):
-    doc = run_db(lambda col: col.find_one({"code": code}))
-    if not doc:
-        return None
-    return {
-        "type": doc["type"],
-        "file_id": doc["file_id"],
-        "nom": doc.get("nom", "-"),
-        "sifat": doc.get("sifat", "-"),
-        "til": doc.get("til", "-"),
-        "vaqt": doc.get("vaqt", "-"),
-    }
-
-
-def parse_numeric_code(value):
-    if not value or not value.isdigit():
-        return None
-    return int(value)
-
-
-def get_series_range_by_code(code):
-    code_num = parse_numeric_code(code)
-    if code_num is None:
-        return None
-
-    def operation(col):
-        cursor = col.find(
-            {
-                "start_code_num": {"$lte": code_num},
-                "end_code_num": {"$gte": code_num},
-            },
-            {"_id": 0},
-        ).sort("start_code_num", 1).limit(1)
-        return next(cursor, None)
-
-    return run_series_db(operation)
-
-
-def get_all_series_ranges():
-    return run_series_db(lambda col: list(col.find({}, {"_id": 0}).sort("start_code_num", 1)))
-
-
-def get_movies_in_range(start_code_num, end_code_num):
-    def operation(col):
-        pipeline = [
-            {
-                "$addFields": {
-                    "code_num": {
-                        "$convert": {"input": "$code", "to": "int", "onError": None, "onNull": None}
-                    }
-                }
-            },
-            {
-                "$match": {
-                    "code_num": {
-                        "$ne": None,
-                        "$gte": start_code_num,
-                        "$lte": end_code_num,
-                    }
-                }
-            },
-            {"$sort": {"code_num": 1}},
-            {"$project": {"_id": 0, "code": 1, "nom": 1, "code_num": 1}},
-        ]
-        return list(col.aggregate(pipeline))
-
-    return run_db(operation)
-
-
-def get_all_folder_names():
-    return run_folders_db(lambda col: [item["name"] for item in col.find({}, {"_id": 0, "name": 1}).sort("name", 1)])
-
-
-def folder_exists_by_name(name):
-    return run_folders_db(lambda col: col.find_one({"name": name}, {"_id": 1}) is not None)
-
-
-def get_folder_by_code(code):
-    return run_folders_db(lambda col: col.find_one({"codes": code}, {"_id": 0, "name": 1, "codes": 1}))
-
-
-def add_movie_to_folder(folder_name, code):
-    run_folders_db(
-        lambda col: col.update_one(
-            {"name": folder_name},
-            {
-                "$set": {"name": folder_name, "name_lower": folder_name.lower()},
-                "$addToSet": {"codes": code},
-                "$setOnInsert": {"created_at": int(time.time())},
-            },
-            upsert=True,
-        )
-    )
-
-
-def add_movies_to_folder(folder_name, codes):
-    unique_codes = sort_codes_for_folder(list(set(codes)))
-    if not unique_codes:
-        return
-    run_folders_db(
-        lambda col: col.update_one(
-            {"name": folder_name},
-            {
-                "$set": {"name": folder_name, "name_lower": folder_name.lower()},
-                "$addToSet": {"codes": {"$each": unique_codes}},
-                "$setOnInsert": {"created_at": int(time.time())},
-            },
-            upsert=True,
-        )
-    )
-
-
-def get_existing_movie_codes(codes):
-    if not codes:
-        return []
-    return run_db(
-        lambda col: [item["code"] for item in col.find({"code": {"$in": codes}}, {"_id": 0, "code": 1})]
-    )
-
-
-def sort_codes_for_folder(codes):
-    numeric = []
-    non_numeric = []
-    for code in codes:
-        parsed = parse_numeric_code(code)
-        if parsed is None:
-            non_numeric.append(code)
-        else:
-            numeric.append((parsed, code))
-    numeric.sort(key=lambda item: item[0])
-    non_numeric.sort()
-    return [item[1] for item in numeric] + non_numeric
-
-
-def get_movies_for_folder(folder_name):
-    folder = run_folders_db(lambda col: col.find_one({"name": folder_name}, {"_id": 0, "codes": 1}))
-    if not folder:
-        return []
-    codes = sort_codes_for_folder(folder.get("codes", []))
-    if not codes:
-        return []
-    code_to_movie = {
-        movie["code"]: movie
-        for movie in run_db(lambda col: list(col.find({"code": {"$in": codes}}, {"_id": 0, "code": 1, "nom": 1})))
-    }
-    return [code_to_movie[code] for code in codes if code in code_to_movie]
-
-
-def get_all_user_ids():
-    raw = run_users_db(
-        lambda col: [
-            item["user_id"]
-            for item in col.find({"is_admin": {"$ne": True}}, {"_id": 0, "user_id": 1})
-        ]
-    )
-    result = []
-    for uid in raw:
-        try:
-            result.append(int(uid))
-        except Exception:
-            pass
-    return result
-
-
-# ===================== SEVIMLILAR =====================
-
-def add_to_favorites(user_id, code):
-    run_users_db(
-        lambda col: col.update_one(
-            {"user_id": user_id},
-            {"$addToSet": {"favorites": code}},
-            upsert=True,
-        )
-    )
-
-
-def remove_from_favorites(user_id, code):
-    run_users_db(
-        lambda col: col.update_one(
-            {"user_id": user_id},
-            {"$pull": {"favorites": code}},
-        )
-    )
-
-
-def get_favorites(user_id):
-    try:
-        doc = run_users_db(lambda col: col.find_one({"user_id": user_id}, {"favorites": 1, "_id": 0}))
-        if doc and "favorites" in doc:
-            return doc["favorites"]
-        return []
-    except Exception:
-        return []
-
-
-def is_favorite(user_id, code):
-    try:
-        doc = run_users_db(lambda col: col.find_one(
-            {"user_id": user_id, "favorites": code}, {"_id": 1}
-        ))
-        return doc is not None
-    except Exception:
         return False
 
-
-# ===================== VERIFICATION =====================
-
-def mark_user_started(user_id):
-    run_users_db(
-        lambda col: col.update_one(
-            {"user_id": user_id, "started_at": {"$exists": False}},
-            {"$set": {"started_at": int(time.time())}},
-            upsert=True,
-        )
+    # Soatiga 5 dan ortiq referral → rad etish (ban emas)
+    hour_key = datetime.now(TIMEZONE).strftime("%Y%m%d%H")
+    doc = await referral_hourly.find_one_and_update(
+        {"referrer_id": referred_by, "hour_key": hour_key},
+        {
+            "$inc": {"count": 1},
+            "$setOnInsert": {"created_at": datetime.now(timezone.utc)}
+        },
+        upsert=True,
+        return_document=ReturnDocument.AFTER
     )
+    return doc["count"] <= 5
 
 
-def get_user_started_at(user_id):
+async def check_order_cooldown(user_id: int) -> bool:
+    user = await users.find_one({"user_id": user_id})
+    if not user or not user.get("last_order_time"):
+        return True
     try:
-        doc = run_users_db(lambda col: col.find_one({"user_id": user_id}, {"started_at": 1, "_id": 0}))
-        if doc and "started_at" in doc:
-            return doc["started_at"]
-        return None
+        last = user["last_order_time"]
+        diff = (datetime.now(timezone.utc) - ensure_utc(last)).total_seconds()
+        return diff >= 15
     except Exception:
-        return None
+        return True
 
 
-def get_verification_keyboard():
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("✅ Botga o'tish", url=VERIFICATION_BOT_URL)]]
-    )
-
-
-
-# ===================== MOVIE HELPERS =====================
-
-def get_movie_reply_markup(code, user_id=None):
-    rows = []
-    if user_id is not None and user_id != ADMIN_ID:
-        try:
-            in_fav = is_favorite(user_id, code)
-        except Exception:
-            in_fav = False
-        fav_text = "❤️ Sevimlilardan chiqarish" if in_fav else "🤍 Sevimlilarga qo'shish"
-        rows.append([InlineKeyboardButton(fav_text, callback_data=f"fav:{code}")])
-    if INSTAGRAM_CHANNEL_URL:
-        rows.append([InlineKeyboardButton("Qolgan kino kodlarini ko'rish uchun bosing", url=INSTAGRAM_CHANNEL_URL)])
-    if not rows:
-        return None
-    return InlineKeyboardMarkup(rows)
-
-
-def build_movie_caption(code, data):
-    return (
-        f"🎬 {data.get('nom', '-')}\n"
-        f"🎥 Sifat: {data.get('sifat', '-')}\n"
-        f"🌐 Til: {data.get('til', '-')}\n"
-        f"⏱️ Davomiylik: {data.get('vaqt', '-')}\n"
-        f"🆔 Kod: {code}"
-    )
-
-
-def get_series_parts_keyboard(series_data, movies):
-    rows = []
-    row = []
-    start_code_num = series_data["start_code_num"]
-    for movie in movies:
-        part_number = (movie["code_num"] - start_code_num) + 1
-        row.append(
-            InlineKeyboardButton(
-                f"{part_number}-qism",
-                callback_data=f"{SERIES_CALLBACK_PREFIX}{movie['code']}",
-            )
-        )
-        if len(row) == 3:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    return InlineKeyboardMarkup(rows)
-
-
-def get_folder_parts_keyboard(movies):
-    rows = []
-    row = []
-    for index, movie in enumerate(movies, start=1):
-        row.append(
-            InlineKeyboardButton(
-                f"{index}-qism",
-                callback_data=f"{SERIES_CALLBACK_PREFIX}{movie['code']}",
-            )
-        )
-        if len(row) == 3:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    return InlineKeyboardMarkup(rows)
-
-
-async def send_movie_to_chat(target_message, code, data, user_id=None):
-    caption = build_movie_caption(code, data)
-    reply_markup = get_movie_reply_markup(code, user_id=user_id)
-    file_id = data["file_id"]
-    if data["type"] == "video":
-        await target_message.reply_video(video=file_id, caption=caption, reply_markup=reply_markup)
-    else:
-        await target_message.reply_document(document=file_id, caption=caption, reply_markup=reply_markup)
-
-
-async def send_series_parts_prompt(target_message, series_data, movies):
-    await target_message.reply_text(
-        f"🎞️ {series_data['title']}\n"
-        f"🧾 Kodlar oralig'i: {series_data['start_code_num']} - {series_data['end_code_num']}\n"
-        "Kerakli qismni tanlang:",
-        reply_markup=get_series_parts_keyboard(series_data, movies),
-    )
-
-
-async def send_folder_parts_prompt(target_message, folder_data, movies):
-    await target_message.reply_text(
-        f"🎞️ {folder_data['name']}\n"
-        f"📚 Qismlar soni: {len(movies)}\n"
-        "Kerakli qismni tanlang:",
-        reply_markup=get_folder_parts_keyboard(movies),
-    )
-
-
-def track_user(user):
-    if user is None:
-        return
-    run_users_db(
-        lambda col: col.update_one(
-            {"user_id": user.id},
-            {
-                "$set": {
-                    "user_id": user.id,
-                    "username": user.username or "",
-                    "first_name": user.first_name or "",
-                    "last_name": user.last_name or "",
-                    "is_admin": user.id == ADMIN_ID,
-                    "last_seen_at": int(time.time()),
-                }
-            },
-            upsert=True,
-        )
-    )
-
-
-def get_tracked_user_count():
-    return run_users_db(lambda col: col.count_documents({"is_admin": {"$ne": True}}))
-
-
-def remember_user(update):
-    user = update.effective_user
-    if user is None:
-        return
+async def check_support_cooldown(user_id: int):
+    doc = await support_cooldown.find_one({"user_id": user_id})
+    if not doc or not doc.get("last_sent_at"):
+        return True, 0
     try:
-        track_user(user)
+        last = doc["last_sent_at"]
+        diff = (datetime.now(timezone.utc) - ensure_utc(last)).total_seconds()
+        if diff >= 3600:
+            return True, 0
+        minutes_left = int((3600 - diff) / 60) + 1
+        return False, minutes_left
     except Exception:
-        logger.exception("Foydalanuvchini saqlashda xato yuz berdi")
+        return True, 0
 
 
-# ===================== TUGMALAR =====================
+async def update_support_cooldown(user_id: int):
+    await support_cooldown.update_one(
+        {"user_id": user_id},
+        {"$set": {"last_sent_at": datetime.now(timezone.utc)}},
+        upsert=True
+    )
 
-def get_sifat_keyboard():
-    return ReplyKeyboardMarkup(
+
+async def is_member(channel_id_str: str, user_id: int) -> bool:
+    try:
+        cid = int(channel_id_str)
+        member = await bot.get_chat_member(cid, user_id)
+        if member.status in ["member", "administrator", "creator", "restricted"]:
+            return True
+    except Exception as e:
+        logger.warning(f"get_chat_member xato {channel_id_str}: {e}")
+    # Zaявka (join request) yuborgan bo'lsa ham a'zo sifatida qabul qilamiz
+    req = await join_requests_col.find_one({"user_id": user_id, "channel_id": channel_id_str})
+    return req is not None
+
+async def check_subscription(user_id: int):
+    chs = await get_channels()
+    if not chs:
+        return True, []
+    not_subbed = []
+    for ch in chs:
+        ok = await is_member(ch["channel_id"], user_id)
+        if not ok:
+            not_subbed.append(ch)
+    return len(not_subbed) == 0, not_subbed
+
+
+async def get_min_referrals() -> int:
+    val = await get_setting("min_referrals")
+    try:
+        return int(val)
+    except Exception:
+        return MIN_REFERRALS_FOR_GIFT
+
+
+async def get_referral_count(user_id: int) -> int:
+    user = await users.find_one({"user_id": user_id})
+    return user.get("referral_count", 0) if user else 0
+
+
+async def get_variants(vtype: str) -> list:
+    doc = await settings_col.find_one({"key": f"{vtype}_variants"})
+    if not doc:
+        return []
+    try:
+        return json.loads(doc["value"])
+    except Exception:
+        return []
+
+
+async def set_variant_slot(vtype: str, slot: int, stars: int, amount: float):
+    variants = await get_variants(vtype)
+    while len(variants) <= slot:
+        variants.append([0, 0])
+    variants[slot] = [stars, round(amount, 2)]
+    await settings_col.update_one(
+        {"key": f"{vtype}_variants"},
+        {"$set": {"value": json.dumps(variants)}},
+        upsert=True
+    )
+
+
+async def add_exchange_order(
+    user_id: int, username: str, full_name: str,
+    order_type: str, stars: int, amount: float,
+    detail1: str, detail2: str
+) -> str:
+    result = await exchange_orders.insert_one({
+        "type": order_type,
+        "user_id": user_id,
+        "username": username,
+        "full_name": full_name,
+        "stars": stars,
+        "amount": amount,
+        "detail1": detail1,
+        "detail2": detail2,
+        "status": "pending",
+        "created_at": datetime.now(timezone.utc)
+    })
+    order_id = str(result.inserted_id)
+    return order_id
+
+
+async def complete_exchange_order(order_id: str):
+    await exchange_orders.update_one(
+        {"_id": ObjectId(order_id)},
+        {"$set": {"status": "done"}}
+    )
+
+
+async def create_transfer(from_user_id: int, amount: float) -> str:
+    token = secrets.token_hex(6)  # 12 belgili
+    await transfers_col.insert_one({
+        "token": token,
+        "from_user_id": from_user_id,
+        "amount": amount,
+        "net_amount": round(amount * 0.95, 2),
+        "commission": round(amount * 0.05, 2),
+        "status": "pending",
+        "to_user_id": None,
+        "created_at": datetime.now(timezone.utc)
+    })
+    return token
+
+
+async def get_transfer(token: str):
+    return await transfers_col.find_one({"token": token})
+
+
+async def use_transfer(token: str, to_user_id: int) -> bool:
+    result = await transfers_col.find_one_and_update(
+        {"token": token, "status": "pending"},
+        {"$set": {"status": "used", "to_user_id": to_user_id, "used_at": datetime.now(timezone.utc)}},
+        return_document=ReturnDocument.AFTER
+    )
+    return result is not None
+
+
+async def cancel_transfer(token: str, from_user_id: int) -> bool:
+    result = await transfers_col.find_one_and_update(
+        {"token": token, "from_user_id": from_user_id, "status": "pending"},
+        {"$set": {"status": "cancelled"}},
+        return_document=ReturnDocument.AFTER
+    )
+    return result is not None
+
+
+async def get_pending_exchange_orders():
+    return await exchange_orders.find(
+        {"status": "pending"}
+    ).sort("created_at", 1).to_list(length=100)
+
+
+# ===================== GIFTS =====================
+GIFTS = [
+    {"emoji": "💝", "name": "Heart",   "stars": 15},
+    {"emoji": "🧸", "name": "Bear",    "stars": 15},
+    {"emoji": "🎁", "name": "Present", "stars": 25},
+    {"emoji": "🌹", "name": "Rose",    "stars": 25},
+    {"emoji": "🎂", "name": "Cake",    "stars": 50},
+    {"emoji": "💐", "name": "Bouquet", "stars": 50},
+    {"emoji": "🚀", "name": "Rocket",  "stars": 50},
+    {"emoji": "🏆", "name": "Trophy",  "stars": 100},
+    {"emoji": "💍", "name": "Ring",    "stars": 100},
+    {"emoji": "💎", "name": "Diamond", "stars": 100},
+]
+
+
+# ===================== STATES =====================
+class AdminStates(StatesGroup):
+    add_channel_link     = State()
+    add_channel_id       = State()
+    set_referral_stars   = State()
+    set_subscribe_stars  = State()
+    set_min_referrals    = State()
+    set_pubg_variant     = State()
+    broadcast            = State()
+    add_balance_input    = State()
+    deduct_balance_input = State()
+    search_user          = State()
+    send_user_msg        = State()
+
+
+class UserStates(StatesGroup):
+    support_message      = State()
+    pubg_id              = State()
+    pubg_nick            = State()
+    transfer_amount      = State()
+    zayafka_tg_username  = State()
+
+
+# ===================== BOT & ROUTER =====================
+bot    = Bot(token=BOT_TOKEN)
+dp     = Dispatcher(storage=MemoryStorage())
+router = Router()
+
+_users_cache: list = []
+
+
+# ===================== BAN MIDDLEWARE =====================
+
+class BanMiddleware(BaseMiddleware):
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: Dict[str, Any]
+    ) -> Any:
+        user = data.get("event_from_user")
+        if user and user.id != ADMIN_ID:
+            banned = await is_banned(user.id)
+            if banned:
+                if hasattr(event, "answer"):
+                    try:
+                        await event.answer("🚫 Siz botdan bloklangansiz.")
+                    except Exception:
+                        pass
+                return
+        return await handler(event, data)
+
+
+# ===================== KLAVIATURALAR =====================
+def main_menu(user_id: int) -> InlineKeyboardMarkup:
+    buttons = [
         [
-            ["480p", "720p", "1080p"],
-            ["1080p Full HD"],
-            [KEEP_PREVIOUS_TEXT],
+            InlineKeyboardButton(text="⭐ Balansim",      callback_data="balance"),
+            InlineKeyboardButton(text="👥 Referral",      callback_data="referral"),
         ],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
-
-
-def get_til_keyboard():
-    return ReplyKeyboardMarkup(
+        [InlineKeyboardButton(text="🎁 Gift olish",       callback_data="buy_gift")],
+        [InlineKeyboardButton(text="📢 Kanallarga obuna", callback_data="channels")],
+        [InlineKeyboardButton(text="🎮 PUBG UC",             callback_data="exchange_pubg")],
+        [InlineKeyboardButton(text="📋 Transaksiyalar",   callback_data="transactions")],
         [
-            ["🇺🇿 O'zbek", "🇷🇺 Rus", "🇬🇧 Ingliz"],
-            [KEEP_PREVIOUS_TEXT],
+            InlineKeyboardButton(text="🏆 Reyting",        callback_data="leaderboard"),
+            InlineKeyboardButton(text="💸 Stars uzatish",  callback_data="transfer_menu"),
         ],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
-
-
-def get_confirm_keyboard():
-    return ReplyKeyboardMarkup(
-        [[CONFIRM_SAVE_TEXT, CONFIRM_CANCEL_TEXT]],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
-
-
-def get_folder_choice_keyboard():
-    return ReplyKeyboardMarkup(
-        [
-            [FOLDER_SKIP_TEXT],
-            [FOLDER_CREATE_TEXT, FOLDER_ADD_EXISTING_TEXT],
-        ],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
-
-
-def build_folder_list_keyboard(folder_names):
-    rows = []
-    row = []
-    for name in folder_names:
-        row.append(name)
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([FOLDER_BACK_TEXT, FOLDER_SKIP_TEXT])
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True, one_time_keyboard=True)
-
-
-def get_jild_codes_keyboard():
-    return ReplyKeyboardMarkup(
-        [[JILD_FINISH_TEXT, JILD_CLEAR_TEXT]],
-        resize_keyboard=True,
-        one_time_keyboard=False,
-    )
-
-
-def get_kod_suggestion_keyboard(next_code):
-    return ReplyKeyboardMarkup(
-        [[next_code, KEEP_PREVIOUS_TEXT]],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
-
-
-def get_admin_menu_keyboard():
-    return ReplyKeyboardMarkup(
-        [
-            ["/edit", "/delete <kod>"],
-            ["/jild", "/seriallist"],
-            ["/foydalanuvchi 777", "/adminlik"],
-            ["/ochirish", "/stat"],
-            ["/top", "/sevimli"],
-            ["/help"],
-        ],
-        resize_keyboard=True,
-        one_time_keyboard=False,
-    )
-
-
-def get_broadcast_stop_keyboard():
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("⛔ Yuborishni to'xtatish", callback_data="stop_broadcast")]]
-    )
-
-
-def get_bc_ask_button_keyboard():
-    return ReplyKeyboardMarkup(
-        [["✅ Ha, tugma qo'shish", "❌ Yo'q, shunchaki yuborish"]],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
-
-
-def get_bc_cancel_keyboard():
-    return ReplyKeyboardMarkup(
-        [["❌ Bekor qilish"]],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
-
-
-def get_bc_media_skip_keyboard():
-    return ReplyKeyboardMarkup(
-        [["⏭ Media qo'shmasdan o'tish"]],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
-
-
-# ====================================================
-
-def parse_codes_input(raw_value):
-    normalized = (
-        raw_value.replace(",", " ")
-        .replace(";", " ")
-        .replace("\n", " ")
-        .strip()
-    )
-    if not normalized:
-        return [], ["bo'sh qiymat"]
-
-    parsed_codes = set()
-    invalid_tokens = []
-    for token in normalized.split():
-        value = token.strip()
-        if not value:
-            continue
-        if "-" in value:
-            parts = value.split("-", 1)
-            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                start_num = int(parts[0])
-                end_num = int(parts[1])
-                if start_num <= end_num:
-                    for code_num in range(start_num, end_num + 1):
-                        parsed_codes.add(str(code_num))
-                    continue
-        elif value.isdigit():
-            parsed_codes.add(value)
-            continue
-        invalid_tokens.append(value)
-    return sort_codes_for_folder(list(parsed_codes)), invalid_tokens
-
-
-def format_codes_for_text(codes, limit=20):
-    if not codes:
-        return "-"
-    if len(codes) <= limit:
-        return ", ".join(codes)
-    preview = ", ".join(codes[:limit])
-    return f"{preview} ... (jami {len(codes)} ta)"
-
-
-async def send_confirm_prompt(update, data):
-    await update.message.reply_text(
-        f"📋 Tekshirib chiqing:\n\n"
-        f"🆔 Kod: {data['kod']}\n"
-        f"🎬 Nom: {data['nom']}\n"
-        f"🎥 Sifat: {data['sifat']}\n"
-        f"🌐 Til: {data['til']}\n"
-        f"⏱️ Davomiylik: {data['vaqt']}\n\n"
-        f"Saqlaymizmi?",
-        reply_markup=get_confirm_keyboard(),
-    )
-
-
-# State raqamlari
-KOD_VAQT, NOM, SIFAT, TIL, VAQT, CONFIRM, FOLDER_CHOICE, FOLDER_CREATE, FOLDER_PICK = range(9)
-EDIT_KOD, EDIT_NOM, EDIT_SIFAT, EDIT_TIL, EDIT_VAQT = range(9, 14)
-JILD_CODES, JILD_NAME = range(14, 16)
-# Broadcast states — BC_GET_MEDIA qo'shildi (range 16..22)
-BC_GET_TEXT, BC_GET_MEDIA, BC_ASK_BUTTON, BC_GET_URL, BC_GET_BTN_NAME, BC_CONFIRM = range(16, 22)
-
-
-async def log_error(update: object, context):
-    logger.exception("Telegram handler error", exc_info=context.error)
-
-
-async def reply_service_unavailable(update):
-    if update.message:
-        await update.message.reply_text(SERVICE_UNAVAILABLE_TEXT)
-    elif update.callback_query and update.callback_query.message:
-        await update.callback_query.message.reply_text(SERVICE_UNAVAILABLE_TEXT)
-
-
-# ===================== START =====================
-
-async def start(update, context):
-    remember_user(update)
-    user_id = update.message.from_user.id
-
+        [InlineKeyboardButton(text="📝 Zayafka",            callback_data="zayafka")],
+        [InlineKeyboardButton(text="⏰ Ish vaqti",        callback_data="work_hours")],
+        [InlineKeyboardButton(text="🆘 Yordam / Muammo", callback_data="support")],
+        [InlineKeyboardButton(text="ℹ️ Bot haqida",      callback_data="about")],
+    ]
     if user_id == ADMIN_ID:
-        await update.message.reply_text(
-            "Salom Admin! Movie HD botiga xush kelibsiz!\n\n"
-            "Kino qo'shish uchun video yoki fayl yuboring.",
-            reply_markup=get_admin_menu_keyboard(),
+        buttons.append([InlineKeyboardButton(text="🔧 Admin panel", callback_data="admin_panel")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def admin_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Kanal qo'shish",       callback_data="admin_add_channel")],
+        [InlineKeyboardButton(text="➖ Kanal o'chirish",      callback_data="admin_remove_channel")],
+        [InlineKeyboardButton(text="⭐ Referral stars sozla", callback_data="admin_set_referral")],
+        [InlineKeyboardButton(text="⭐ Obuna stars sozla",    callback_data="admin_set_subscribe")],
+        [InlineKeyboardButton(text="👥 Min referral sozla",   callback_data="admin_set_min_refs")],
+        [InlineKeyboardButton(text="💰 Balans qo'shish",      callback_data="admin_add_balance")],
+        [InlineKeyboardButton(text="💸 Balans ayirish",       callback_data="admin_deduct_balance")],
+        [InlineKeyboardButton(text="📦 Gift buyurtmalar",       callback_data="admin_orders")],
+        [InlineKeyboardButton(text="💱 Almashtirish buyurtmalari", callback_data="admin_exc_orders")],
+        [InlineKeyboardButton(text="🎮 PUBG variantlari",      callback_data="admin_pubg_config")],
+        [InlineKeyboardButton(text="🔍 Foydalanuvchi qidirish", callback_data="admin_search_user")],
+        [InlineKeyboardButton(text="📋 Zayafka buyurtmalari",  callback_data="admin_zayafka")],
+        [InlineKeyboardButton(text="📊 Statistika",           callback_data="admin_stats")],
+        [InlineKeyboardButton(text="📣 Xabar yuborish",       callback_data="admin_broadcast")],
+        [InlineKeyboardButton(text="👥 Foydalanuvchilar",     callback_data="admin_users")],
+        [InlineKeyboardButton(text="🚫 Banlangan userlar",    callback_data="admin_banned")],
+        [InlineKeyboardButton(text="🔙 Ortga",                callback_data="back_main")],
+    ])
+
+
+async def gifts_keyboard(user_balance: float) -> InlineKeyboardMarkup:
+    buttons = []
+    row = []
+    for i, gift in enumerate(GIFTS):
+        mark = "✅" if user_balance >= gift["stars"] else "❌"
+        btn = InlineKeyboardButton(
+            text=f"{gift['emoji']} {gift['stars']}⭐ {mark}",
+            callback_data=f"buyg_{i}"
+        )
+        row.append(btn)
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([InlineKeyboardButton(text="🔙 Ortga", callback_data="back_main")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def back_kb(cb: str = "back_main") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Ortga", callback_data=cb)]
+    ])
+
+
+# ===================== MAJBURIY OBUNA =====================
+
+async def show_subscription_required(target, not_subbed: list, is_callback: bool = False) -> None:
+    buttons = []
+    for ch in not_subbed:
+        link = ch.get("channel_link", "")
+        if link:
+            buttons.append([InlineKeyboardButton(text=f"📢 {ch['channel_name']}", url=link)])
+    buttons.append([InlineKeyboardButton(text="✅ Tekshirdim", callback_data="verify_sub")])
+
+    text = (
+        "🔒 <b>Majburiy obuna!</b>\n\n"
+        "Botdan foydalanish uchun quyidagi kanallarga obuna bo'lishingiz shart:\n\n"
+        "Obuna bo'lgandan so'ng <b>✅ Tekshirdim</b> tugmasini bosing."
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+
+    if is_callback:
+        try:
+            await target.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        try:
+            await target.answer()
+        except Exception:
+            pass
+    else:
+        await target.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(F.data == "verify_sub")
+async def verify_subscription(call: CallbackQuery):
+    user_id = call.from_user.id
+    is_subbed, not_subbed = await check_subscription(user_id)
+
+    if not is_subbed:
+        await call.answer("❌ Hali barcha kanallarga obuna bo'lmadingiz!", show_alert=True)
+        await show_subscription_required(call, not_subbed, is_callback=True)
+        return
+
+    balance   = await get_balance(user_id)
+    ref_stars = await get_setting("referral_stars") or "0.25"
+    sub_stars = await get_setting("subscribe_stars") or "0.10"
+    min_refs  = await get_min_referrals()
+
+    await call.message.edit_text(
+        f"⭐ <b>Stars Gift Bot</b>\n\n"
+        f"✅ <b>Obuna tasdiqlandi!</b>\n\n"
+        f"💰 Balansingiz: <b>{balance}⭐</b>\n\n"
+        f"• Do'st taklif → <b>+{ref_stars}⭐</b>\n"
+        f"• Kanal obuna → <b>+{sub_stars}⭐</b>\n"
+        f"• Stars to'pla → 🎁 Gift ol!\n\n"
+        f"⏰ Gift olish vaqti: <b>20:00 — 00:00</b>\n"
+        f"👥 Gift uchun kamida <b>{min_refs} ta referral</b> kerak!",
+        reply_markup=main_menu(user_id),
+        parse_mode="HTML"
+    )
+    await call.answer("✅ Obuna tasdiqlandi!")
+
+
+# ===================== CHANNELS RENDER =====================
+
+async def render_channels_menu(user_id: int, message) -> None:
+    """
+    Kanallar menyusini render qiladi.
+    Oddiy channel_link ishlatiladi (join request yo'q).
+    Foydalanuvchi avval bonus olgan bo'lsa ✅, bo'lmasa ❌ ko'rinadi.
+    """
+    chs       = await get_channels()
+    sub_stars = await get_setting("subscribe_stars") or "0.10"
+
+    if not chs:
+        await message.edit_text(
+            "📢 Hozircha kanallar yo'q.",
+            reply_markup=back_kb()
         )
         return
 
-    try:
-        mark_user_started(user_id)
-    except Exception:
-        logger.exception("Foydalanuvchi started_at ni saqlashda xato")
+    buttons = []
+    for ch in chs:
+        channel_id_str = ch["channel_id"]
 
-    await update.message.reply_text(
-        "🎬 Salom! Movie HD botiga xush kelibsiz!\n\n"
-        "✅ Botdan foydalanish uchun quyidagi botga o'ting va /start bosing:\n\n"
-        "⬇️ Tugmani bosing va start bosing:",
-        reply_markup=get_verification_keyboard(),
-    )
-    await update.message.reply_text(
-        "⏳ Start bosgandan so'ng 10 soniya kuting va qayta urining.\n\n"
-        "✅ Shundan so'ng bu yerga kino kodini yuboring!"
-    )
+        # Bonus olganmi?
+        bonus_doc = await channel_bonus.find_one({
+            "user_id": user_id,
+            "channel_id": channel_id_str
+        })
+        icon = "✅" if bonus_doc else "❌"
 
+        # Oddiy kanal linki
+        link = ch.get("channel_link", "")
 
-async def unknown_command(update, context):
-    await update.message.reply_text("❓ Bu komanda mavjud emas. Kino kodini yozing.")
-
-
-def seconds_to_hhmmss(seconds: int) -> str:
-    if not seconds or seconds <= 0:
-        return "-"
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
-    secs = seconds % 60
-    if hours > 0:
-        return f"{hours}:{minutes:02d}:{secs:02d}"
-    else:
-        return f"{minutes}:{secs:02d}"
-
-
-# ===================== BROADCAST =====================
-
-async def _remove_broadcast_stop_button(bot, chat_id, message_id):
-    global _broadcast_status_message_id
-    if message_id is None:
-        return
-    try:
-        await bot.edit_message_reply_markup(
-            chat_id=chat_id,
-            message_id=message_id,
-            reply_markup=None,
-        )
-    except Exception:
-        pass
-    _broadcast_status_message_id = None
-
-
-async def admin_broadcast_start(update, context):
-    """Broadcast conversation boshlaydi — matn so'raydi"""
-    remember_user(update)
-    user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
-        return ConversationHandler.END
-
-    if _broadcast_active:
-        await update.message.reply_text("⚠️ Hozir yuborish jarayoni faol. Kuting yoki /cancel bosing.")
-        return ConversationHandler.END
-
-    await update.message.reply_text(
-        "📢 Ommaviy xabar yozish\n\n"
-        "Yubormoqchi bo'lgan matnni kiriting.\n"
-        "Formatlash ishlaydi:\n"
-        "  *qalin matn*\n"
-        "  _kursiv matn_\n"
-        "  `kod`\n"
-        "  [Tugma nomi](https://link.com)\n\n"
-        "❌ Bekor qilish uchun /cancel",
-        reply_markup=get_bc_cancel_keyboard(),
-    )
-    return BC_GET_TEXT
-
-
-async def bc_get_text(update, context):
-    """Admin yozgan matnni oladi"""
-    text = update.message.text.strip()
-
-    if text in ("❌ Bekor qilish", "/cancel"):
-        await update.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
-        return ConversationHandler.END
-
-    if not text:
-        await update.message.reply_text("Matn bo'sh bo'lmasin. Qayta yuboring:")
-        return BC_GET_TEXT
-
-    context.user_data["bc_text"] = text
-    context.user_data["bc_media"] = None
-    context.user_data["bc_media_type"] = None
-
-    await update.message.reply_text(
-        "🖼 Xabarga rasm, GIF yoki video qo'shmoqchimisiz?\n\n"
-        "Rasm, GIF yoki video yuboring.\n"
-        "Yoki o'tkazib yuborish uchun tugmani bosing:",
-        reply_markup=get_bc_media_skip_keyboard(),
-    )
-    return BC_GET_MEDIA
-
-
-async def bc_get_media(update, context):
-    """Rasm, GIF yoki video qabul qiladi"""
-    msg = update.message
-
-    # Skip tugmasi bosildi
-    if msg.text and msg.text.strip() in ("⏭ Media qo'shmasdan o'tish", "❌ Bekor qilish", "/cancel"):
-        if msg.text.strip() in ("❌ Bekor qilish", "/cancel"):
-            await msg.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
-            return ConversationHandler.END
-        # Media yo'q, tugmaga o'tamiz
-        context.user_data["bc_media"] = None
-        context.user_data["bc_media_type"] = None
-        await msg.reply_text(
-            "🔗 Xabarga inline tugma qo'shmoqchimisiz?\n\n"
-            "Tugma bosilganda foydalanuvchi siz bergan linkka o'tadi.",
-            reply_markup=get_bc_ask_button_keyboard(),
-        )
-        return BC_ASK_BUTTON
-
-    # Rasm
-    if msg.photo:
-        file_id = msg.photo[-1].file_id
-        context.user_data["bc_media"] = file_id
-        context.user_data["bc_media_type"] = "photo"
-        media_label = "🖼 Rasm"
-
-    # GIF (animation)
-    elif msg.animation:
-        file_id = msg.animation.file_id
-        context.user_data["bc_media"] = file_id
-        context.user_data["bc_media_type"] = "animation"
-        media_label = "🎞 GIF"
-
-    # Video
-    elif msg.video:
-        file_id = msg.video.file_id
-        context.user_data["bc_media"] = file_id
-        context.user_data["bc_media_type"] = "video"
-        media_label = "🎬 Video"
-
-    else:
-        await msg.reply_text(
-            "⚠️ Faqat rasm, GIF yoki video yuboring.\n"
-            "O'tkazib yuborish uchun tugmani bosing:",
-            reply_markup=get_bc_media_skip_keyboard(),
-        )
-        return BC_GET_MEDIA
-
-    await msg.reply_text(
-        f"✅ {media_label} qabul qilindi!\n\n"
-        "🔗 Xabarga inline tugma qo'shmoqchimisiz?\n\n"
-        "Tugma bosilganda foydalanuvchi siz bergan linkka o'tadi.",
-        reply_markup=get_bc_ask_button_keyboard(),
-    )
-    return BC_ASK_BUTTON
-
-
-async def bc_ask_button(update, context):
-    """Tugma kerakmi yo'qmi"""
-    choice = update.message.text.strip()
-
-    if choice in ("❌ Bekor qilish", "/cancel"):
-        await update.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
-        return ConversationHandler.END
-
-    if choice == "✅ Ha, tugma qo'shish":
-        await update.message.reply_text(
-            "🌐 Tugma URL manzilini yuboring:\n\n"
-            "Misol: https://t.me/kanalim\n"
-            "yoki: https://example.com",
-            reply_markup=get_bc_cancel_keyboard(),
-        )
-        return BC_GET_URL
-
-    if choice == "❌ Yo'q, shunchaki yuborish":
-        context.user_data["bc_url"] = None
-        context.user_data["bc_btn_name"] = None
-        return await _bc_show_preview(update, context)
-
-    await update.message.reply_text(
-        "Tugmalardan birini tanlang.",
-        reply_markup=get_bc_ask_button_keyboard(),
-    )
-    return BC_ASK_BUTTON
-
-
-async def bc_get_url(update, context):
-    """URL manzilini oladi"""
-    url = update.message.text.strip()
-
-    if url in ("❌ Bekor qilish", "/cancel"):
-        await update.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
-        return ConversationHandler.END
-
-    if not (url.startswith("http://") or url.startswith("https://") or url.startswith("tg://")):
-        await update.message.reply_text(
-            "⚠️ URL noto'g'ri formatda.\n\n"
-            "https:// yoki http:// bilan boshlang.\n"
-            "Misol: https://t.me/kanalim",
-            reply_markup=get_bc_cancel_keyboard(),
-        )
-        return BC_GET_URL
-
-    context.user_data["bc_url"] = url
-    await update.message.reply_text(
-        "✏️ Tugma ustida ko'rinadigan matnni yuboring:\n\n"
-        "Misol: 📢 Kanalga o'tish",
-        reply_markup=get_bc_cancel_keyboard(),
-    )
-    return BC_GET_BTN_NAME
-
-
-async def bc_get_btn_name(update, context):
-    """Tugma nomini oladi"""
-    btn_name = update.message.text.strip()
-
-    if btn_name in ("❌ Bekor qilish", "/cancel"):
-        await update.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
-        return ConversationHandler.END
-
-    if not btn_name:
-        await update.message.reply_text("Tugma nomi bo'sh bo'lmasin. Qayta yuboring:")
-        return BC_GET_BTN_NAME
-
-    context.user_data["bc_btn_name"] = btn_name
-    return await _bc_show_preview(update, context)
-
-
-async def _bc_show_preview(update, context):
-    """Preview ko'rsatadi va tasdiqlash so'raydi"""
-    d = context.user_data
-    bc_text = d.get("bc_text", "")
-    bc_url = d.get("bc_url")
-    bc_btn_name = d.get("bc_btn_name")
-    bc_media = d.get("bc_media")
-    bc_media_type = d.get("bc_media_type")
-
-    user_markup = None
-    if bc_url and bc_btn_name:
-        user_markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton(bc_btn_name, url=bc_url)]
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"{icon} {ch['channel_name']}",
+                url=link
+            ),
+            InlineKeyboardButton(
+                text="🔄 Tekshirish",
+                callback_data=f"checksub_{channel_id_str}"
+            )
         ])
 
-    # Media bor bo'lsa, uni preview sifatida yuboramiz
-    if bc_media and bc_media_type:
-        try:
-            if bc_media_type == "photo":
-                await update.message.reply_photo(
-                    photo=bc_media,
-                    caption=f"👁 Ko'rinishi (preview):\n\n{bc_text}",
-                    reply_markup=user_markup,
-                    parse_mode="Markdown",
-                )
-            elif bc_media_type == "animation":
-                await update.message.reply_animation(
-                    animation=bc_media,
-                    caption=f"👁 Ko'rinishi (preview):\n\n{bc_text}",
-                    reply_markup=user_markup,
-                    parse_mode="Markdown",
-                )
-            elif bc_media_type == "video":
-                await update.message.reply_video(
-                    video=bc_media,
-                    caption=f"👁 Ko'rinishi (preview):\n\n{bc_text}",
-                    reply_markup=user_markup,
-                    parse_mode="Markdown",
-                )
-        except Exception:
-            logger.exception("Preview media yuborishda xato")
-            await update.message.reply_text(
-                f"👁 Ko'rinishi (media preview xato):\n\n{bc_text}",
-                reply_markup=user_markup,
-                parse_mode="Markdown",
-            )
-    else:
-        preview_header = "👁 Ko'rinishi:\n─────────────────\n"
-        preview_footer = "\n─────────────────"
-        if bc_url and bc_btn_name:
-            preview_footer += f"\n[ {bc_btn_name} ]"
-        preview_footer += "\n─────────────────\n\nYuborishni tasdiqlaysizmi?"
-        await update.message.reply_text(
-            preview_header + bc_text + preview_footer,
-            reply_markup=ReplyKeyboardRemove(),
-            parse_mode="Markdown",
+    buttons.append([InlineKeyboardButton(
+        text="🔄 Hammasini tekshirish",
+        callback_data="check_sub"
+    )])
+    buttons.append([InlineKeyboardButton(text="🔙 Ortga", callback_data="back_main")])
+
+    await message.edit_text(
+        f"📢 <b>Kanallarga obuna bo'ling</b>\n\n"
+        f"Har bir kanal uchun: <b>+{sub_stars}⭐</b>\n\n"
+        f"✅ = Bonus olindi\n"
+        f"❌ = Hali bonus olinmagan\n\n"
+        f"Kanal nomiga bosib obuna bo'ling,\n"
+        f"keyin <b>🔄 Tekshirish</b> tugmasini bosing 👇",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="HTML"
+    )
+
+
+# ===================== JOIN REQUEST HANDLER =====================
+
+@router.chat_join_request()
+async def on_join_request(event: ChatJoinRequest):
+    user_id        = event.from_user.id
+    channel_id_str = str(event.chat.id)
+    try:
+        await join_requests_col.update_one(
+            {"user_id": user_id, "channel_id": channel_id_str},
+            {"$set": {"created_at": datetime.now(timezone.utc)}},
+            upsert=True
         )
-
-    confirm_markup = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("✅ Yuborish", callback_data="bc_yes"),
-            InlineKeyboardButton("✏️ Qayta", callback_data="bc_edit"),
-            InlineKeyboardButton("❌ Bekor", callback_data="bc_cancel"),
-        ]
-    ])
-    await update.message.reply_text("Tanlov:", reply_markup=confirm_markup)
-    return BC_CONFIRM
+        logger.info(f"Join request saqlandi: user={user_id}, channel={channel_id_str}")
+    except Exception as e:
+        logger.error(f"Join request saqlashda xato: {e}")
 
 
-async def _send_bc_message_to_user(bot, uid, bc_text, bc_media, bc_media_type, user_markup):
-    """Bitta foydalanuvchiga broadcast xabar yuboradi (media yoki matn)"""
-    if bc_media and bc_media_type:
-        if bc_media_type == "photo":
-            await bot.send_photo(
-                chat_id=uid,
-                photo=bc_media,
-                caption=bc_text,
-                reply_markup=user_markup,
-                parse_mode="Markdown",
-            )
-        elif bc_media_type == "animation":
-            await bot.send_animation(
-                chat_id=uid,
-                animation=bc_media,
-                caption=bc_text,
-                reply_markup=user_markup,
-                parse_mode="Markdown",
-            )
-        elif bc_media_type == "video":
-            await bot.send_video(
-                chat_id=uid,
-                video=bc_media,
-                caption=bc_text,
-                reply_markup=user_markup,
-                parse_mode="Markdown",
-            )
-    else:
-        await bot.send_message(
-            chat_id=uid,
-            text=bc_text,
-            reply_markup=user_markup,
-            parse_mode="Markdown",
-        )
+# ===================== START HANDLER =====================
 
+@router.message(CommandStart())
+async def cmd_start(message: Message):
+    user_id   = message.from_user.id
+    username  = message.from_user.username or ""
+    full_name = message.from_user.full_name or ""
 
-async def bc_confirm_callback(update, context):
-    """Tasdiqlash inline tugmalari"""
-    global _broadcast_active, _broadcast_status_message_id, _admin_sent_messages
-    query = update.callback_query
-    if query is None:
-        return
-    await query.answer()
-
-    if update.effective_user.id != ADMIN_ID:
+    if await is_banned(user_id):
+        await message.answer("🚫 Siz botdan bloklangansiz. Muammo bo'lsa admin bilan bog'laning.")
         return
 
-    if query.data == "bc_cancel":
-        await query.message.edit_reply_markup(reply_markup=None)
-        await query.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
-        return ConversationHandler.END
+    args = message.text.split()
+    referred_by = None
+    transfer_token = None
+    if len(args) > 1:
+        arg = args[1]
+        if arg.startswith("tr_"):
+            transfer_token = arg[3:]
+        else:
+            try:
+                ref_id = int(arg)
+                if ref_id != user_id:
+                    referred_by = ref_id
+            except ValueError:
+                pass
 
-    if query.data == "bc_edit":
-        await query.message.edit_reply_markup(reply_markup=None)
-        await query.message.reply_text(
-            "Yangi matnni yuboring:",
-            reply_markup=get_bc_cancel_keyboard(),
-        )
-        return BC_GET_TEXT
+    existing = await get_user(user_id)
+    await add_user(user_id, username, full_name, referred_by)
 
-    if query.data == "bc_yes":
-        await query.message.edit_reply_markup(reply_markup=None)
-
-        d = context.user_data
-        bc_text = d.get("bc_text", "")
-        bc_url = d.get("bc_url")
-        bc_btn_name = d.get("bc_btn_name")
-        bc_media = d.get("bc_media")
-        bc_media_type = d.get("bc_media_type")
-
-        user_markup = None
-        if bc_url and bc_btn_name:
-            user_markup = InlineKeyboardMarkup([
-                [InlineKeyboardButton(bc_btn_name, url=bc_url)]
-            ])
-
-        try:
-            user_ids = get_all_user_ids()
-        except Exception:
-            logger.exception("Foydalanuvchilar ro'yxatini olishda xato")
-            await query.message.reply_text(SERVICE_UNAVAILABLE_TEXT)
-            return ConversationHandler.END
-
-        if not user_ids:
-            await query.message.reply_text(
-                "Bazada foydalanuvchilar topilmadi.",
-                reply_markup=get_admin_menu_keyboard(),
+    if not existing and referred_by:
+        abuse_ok = await check_referral_abuse(referred_by)
+        if abuse_ok:
+            ref_stars = float(await get_setting("referral_stars") or 0.25)
+            await users.update_one(
+                {"user_id": referred_by},
+                {"$inc": {"referral_count": 1}}
             )
-            return ConversationHandler.END
-
-        total = len(user_ids)
-        taxminiy = round(total * 0.09 / 60)
-        chat_id = update.effective_chat.id
-
-        # Adminga preview xabarni yuborish (o'chirish uchun saqlaymiz)
-        try:
-            if bc_media and bc_media_type:
-                if bc_media_type == "photo":
-                    preview_msg = await context.bot.send_photo(
-                        chat_id=chat_id,
-                        photo=bc_media,
-                        caption=bc_text,
-                        reply_markup=user_markup,
-                        parse_mode="Markdown",
-                    )
-                elif bc_media_type == "animation":
-                    preview_msg = await context.bot.send_animation(
-                        chat_id=chat_id,
-                        animation=bc_media,
-                        caption=bc_text,
-                        reply_markup=user_markup,
-                        parse_mode="Markdown",
-                    )
-                elif bc_media_type == "video":
-                    preview_msg = await context.bot.send_video(
-                        chat_id=chat_id,
-                        video=bc_media,
-                        caption=bc_text,
-                        reply_markup=user_markup,
-                        parse_mode="Markdown",
-                    )
-                else:
-                    preview_msg = await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=bc_text,
-                        reply_markup=user_markup,
-                        parse_mode="Markdown",
-                    )
-            else:
-                preview_msg = await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=bc_text,
-                    reply_markup=user_markup,
-                    parse_mode="Markdown",
-                )
-
-            if ADMIN_ID not in _admin_sent_messages:
-                _admin_sent_messages[ADMIN_ID] = []
-            short_preview = bc_text[:50].replace("\n", " ")
-            _admin_sent_messages[ADMIN_ID].append({
-                "msg_id": preview_msg.message_id,
-                "chat_id": chat_id,
-                "preview": short_preview,
-            })
-        except Exception:
-            logger.exception("Admin preview xabarini yuborishda xato")
-
-        status_msg = await context.bot.send_message(
-            chat_id=chat_id,
-            text=(
-                f"📢 Yuborish boshlandi!\n"
-                f"Jami: {total} ta foydalanuvchi\n"
-                f"Taxminiy vaqt: ~{taxminiy} daqiqa\n\n"
-                f"✅ Bot ishlashda davom etadi."
-            ),
-            reply_markup=get_broadcast_stop_keyboard(),
-        )
-        _broadcast_status_message_id = status_msg.message_id
-        _broadcast_active = True
-
-        bot = context.bot
-
-        async def do_send():
-            global _broadcast_active, _broadcast_status_message_id
-            sent = 0
-            failed = 0
-            blocked = 0
-
-            for uid in user_ids:
-                if not _broadcast_active:
-                    break
-                try:
-                    await _send_bc_message_to_user(
-                        bot, int(uid), bc_text, bc_media, bc_media_type, user_markup
-                    )
-                    sent += 1
-                except Exception as e:
-                    err = str(e).lower()
-                    if any(k in err for k in ["blocked", "deactivated", "not found", "chat not found"]):
-                        blocked += 1
-                    else:
-                        logger.warning(f"Xabar yuborishda xato (user_id={uid}): {e}")
-                        failed += 1
-                await asyncio.sleep(0.09)
-
-            await _remove_broadcast_stop_button(bot, chat_id, _broadcast_status_message_id)
-            stopped_early = not _broadcast_active
-            _broadcast_active = False
-
-            lines = ["⛔ Broadcast to'xtatildi!" if stopped_early else "✅ Broadcast tugadi!"]
-            lines.append(f"Muvaffaqiyatli: {sent} ta")
-            if blocked:
-                lines.append(f"Bot bloklagan: {blocked} ta")
-            if failed:
-                lines.append(f"Boshqa xato: {failed} ta")
-
+            await add_balance(referred_by, ref_stars, f"Referral bonus: {user_id}")
             try:
                 await bot.send_message(
-                    chat_id=chat_id,
-                    text="\n".join(lines),
-                    reply_markup=get_admin_menu_keyboard(),
+                    referred_by,
+                    f"🎉 Yangi do'stingiz botga qo'shildi!\n"
+                    f"➕ <b>+{ref_stars}⭐</b> hisobingizga qo'shildi!",
+                    parse_mode="HTML"
                 )
             except Exception:
                 pass
 
-        asyncio.create_task(do_send())
-        return ConversationHandler.END
-
-    return BC_CONFIRM
-
-
-async def admin_broadcast_stop_callback(update, context):
-    """⛔ Yuborishni to'xtatish inline tugmasi"""
-    global _broadcast_active, _broadcast_status_message_id
-    query = update.callback_query
-    if query is None:
+    if transfer_token:
+        tr = await get_transfer(transfer_token)
+        if tr is None or tr["status"] != "pending":
+            await message.answer(
+                "❌ Bu transfer havolasi yaroqsiz yoki allaqachon ishlatilgan.",
+                parse_mode="HTML"
+            )
+        elif tr["from_user_id"] == user_id:
+            await message.answer(
+                "❌ O'z transferingizni qabul qila olmaysiz.",
+                parse_mode="HTML"
+            )
+        else:
+            net = tr["net_amount"]
+            await message.answer(
+                f"💸 <b>Stars Transfer</b>\n\n"
+                f"Sizga <b>{tr['amount']}⭐</b> jo'natilgan.\n"
+                f"5% komissiyadan so'ng: <b>{net}⭐</b>\n\n"
+                f"Qabul qilasizmi?",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="✅ Qabul qilish", callback_data=f"tr_accept_{transfer_token}"),
+                    InlineKeyboardButton(text="❌ Rad etish",   callback_data="back_main"),
+                ]]),
+                parse_mode="HTML"
+            )
         return
-    await query.answer("⛔ To'xtatilmoqda...", show_alert=False)
 
-    if update.effective_user.id != ADMIN_ID:
+    # Majburiy obuna tekshiruvi (admin uchun o'tkaziladi)
+    if user_id != ADMIN_ID:
+        is_subbed, not_subbed = await check_subscription(user_id)
+        if not is_subbed:
+            await show_subscription_required(message, not_subbed, is_callback=False)
+            return
+
+    balance   = await get_balance(user_id)
+    ref_stars = await get_setting("referral_stars") or "0.25"
+    sub_stars = await get_setting("subscribe_stars") or "0.10"
+    min_refs  = await get_min_referrals()
+
+    await message.answer(
+        f"⭐ <b>Stars Gift Bot</b>\n\n"
+        f"💰 Balansingiz: <b>{balance}⭐</b>\n\n"
+        f"• Do'st taklif → <b>+{ref_stars}⭐</b>\n"
+        f"• Kanal obuna → <b>+{sub_stars}⭐</b>\n"
+        f"• Stars to'pla → 🎁 Gift ol!\n\n"
+        f"⏰ Gift olish vaqti: <b>20:00 — 00:00</b>\n"
+        f"👥 Gift uchun kamida <b>{min_refs} ta referral</b> kerak!",
+        reply_markup=main_menu(user_id),
+        parse_mode="HTML"
+    )
+
+
+# ===================== WORK HOURS =====================
+
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext):
+    current = await state.get_state()
+    await state.clear()
+    if current:
+        await message.answer("❌ Bekor qilindi.", reply_markup=main_menu(message.from_user.id), parse_mode="HTML")
+    else:
+        await message.answer("🏠 Bosh sahifa:", reply_markup=main_menu(message.from_user.id), parse_mode="HTML")
+
+
+@router.callback_query(F.data == "about")
+async def about_handler(call: CallbackQuery):
+    ref_stars = await get_setting("referral_stars") or "0.25"
+    sub_stars = await get_setting("subscribe_stars") or "0.10"
+    min_refs  = await get_min_referrals()
+    await call.message.edit_text(
+        f"ℹ️ <b>Stars Gift Bot haqida</b>\n\n"
+        f"Bu bot orqali bepul ⭐ Stars yig'ib, Telegram Gift va boshqa mukofotlarga almashtirishingiz mumkin!\n\n"
+        f"<b>Qanday ishlaydi?</b>\n"
+        f"👥 Do'st taklif qiling → <b>+{ref_stars}⭐</b>\n"
+        f"📢 Kanallarga obuna bo'ling → <b>+{sub_stars}⭐</b>\n"
+        f"⭐ Stars yig'ing → kerakli miqdorga yeting\n\n"
+        f"<b>Nimalarga almashtirasiz?</b>\n"
+        f"🎁 Telegram Gift (15⭐ dan)\n"
+        f"🎮 PUBG UC — ID orqali\n\n"
+        f"<b>Shartlar:</b>\n"
+        f"👥 Gift uchun kamida <b>{min_refs} ta referral</b>\n"
+        f"⏰ Gift vaqti: <b>20:00 — 00:00</b>\n"
+        f"🔒 Spam qilganda avtomatik ban\n\n"
+        f"<b>Qo'llab-quvvatlash:</b>\n"
+        f"💬 {SUPPORT_GROUP}",
+        reply_markup=back_kb(), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data == "leaderboard")
+async def leaderboard_handler(call: CallbackQuery):
+    top = await users.find(
+        {"is_banned": {"$ne": True}}
+    ).sort("referral_count", -1).limit(10).to_list(10)
+
+    if not top:
+        await call.answer("Hali ma'lumot yo'q.", show_alert=True)
         return
 
-    _broadcast_active = False
+    lines = ["🏆 <b>TOP-10 Referral Reytingi</b>\n"]
+    medals = ["🥇", "🥈", "🥉"] + ["4️⃣","5️⃣","6️⃣","7️⃣","8️⃣","9️⃣","🔟"]
+    for i, u in enumerate(top):
+        name  = u.get("full_name") or u.get("username") or f"User {u['user_id']}"
+        count = u.get("referral_count", 0)
+        lines.append(f"{medals[i]} <b>{name}</b> — {count} ta referral")
+
+    await call.message.edit_text(
+        "\n".join(lines),
+        reply_markup=back_kb(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+# ===================== P2P TRANSFER =====================
+
+@router.callback_query(F.data == "transfer_menu")
+async def transfer_menu(call: CallbackQuery):
+    balance = await get_balance(call.from_user.id)
+    await call.message.edit_text(
+        f"💸 <b>Stars Uzatish (P2P)</b>\n\n"
+        f"💰 Balansingiz: <b>{balance}⭐</b>\n\n"
+        f"Do'stingizga Stars yuboring.\n"
+        f"• 5% komissiya olinadi\n"
+        f"• Minimal miqdor: <b>10⭐</b>\n"
+        f"• Havola 24 soat amal qiladi\n\n"
+        f"Necha yulduz jo'natmoqchisiz?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="10⭐",  callback_data="tr_quick_10"),
+                InlineKeyboardButton(text="25⭐",  callback_data="tr_quick_25"),
+                InlineKeyboardButton(text="50⭐",  callback_data="tr_quick_50"),
+            ],
+            [
+                InlineKeyboardButton(text="100⭐", callback_data="tr_quick_100"),
+                InlineKeyboardButton(text="200⭐", callback_data="tr_quick_200"),
+                InlineKeyboardButton(text="500⭐", callback_data="tr_quick_500"),
+            ],
+            [InlineKeyboardButton(text="✏️ Boshqa miqdor", callback_data="tr_custom")],
+            [InlineKeyboardButton(text="🔙 Ortga",         callback_data="back_main")],
+        ]),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data == "tr_custom")
+async def transfer_custom(call: CallbackQuery, state: FSMContext):
+    await state.set_state(UserStates.transfer_amount)
+    await call.message.edit_text(
+        "✏️ Miqdorni kiriting (kamida 10⭐):\n\n<i>Bekor qilish: /cancel</i>",
+        reply_markup=back_kb(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("tr_quick_"))
+async def transfer_quick(call: CallbackQuery):
+    try:
+        amount = float(call.data.split("_")[2])
+    except (IndexError, ValueError):
+        await call.answer("Xato!", show_alert=True)
+        return
+    await _process_transfer_create(call.message, call.from_user.id, amount, edit=True)
+    await call.answer()
+
+
+@router.message(UserStates.transfer_amount)
+async def transfer_amount_input(message: Message, state: FSMContext):
+    try:
+        amount = float(message.text.strip())
+    except ValueError:
+        await message.answer("❌ Raqam kiriting. Masalan: 50")
+        return
+    if amount < 10:
+        await message.answer("❌ Minimal miqdor 10⭐.")
+        return
+    await state.clear()
+    await _process_transfer_create(message, message.from_user.id, amount, edit=False)
+
+
+async def _process_transfer_create(msg, user_id: int, amount: float, edit: bool):
+    balance = await get_balance(user_id)
+    if balance < amount:
+        text = f"❌ Balansingiz yetarli emas.\n💰 Balans: <b>{balance}⭐</b>, kerak: <b>{amount}⭐</b>"
+        if edit:
+            await msg.edit_text(text, reply_markup=back_kb(), parse_mode="HTML")
+        else:
+            await msg.answer(text, reply_markup=back_kb(), parse_mode="HTML")
+        return
+
+    net = round(amount * 0.95, 2)
+    commission = round(amount * 0.05, 2)
+
+    ok = await deduct_balance(user_id, amount, f"Transfer yaratildi: -{amount}⭐")
+    if not ok:
+        text = "❌ Balansni ayirishda xato. Qayta urinib ko'ring."
+        if edit:
+            await msg.edit_text(text, reply_markup=back_kb(), parse_mode="HTML")
+        else:
+            await msg.answer(text, reply_markup=back_kb(), parse_mode="HTML")
+        return
+
+    token = await create_transfer(user_id, amount)
+    bot_info = await bot.get_me()
+    link = f"https://t.me/{bot_info.username}?start=tr_{token}"
+
+    text = (
+        f"✅ <b>Transfer havolasi yaratildi!</b>\n\n"
+        f"💸 Jo'natildi: <b>{amount}⭐</b>\n"
+        f"🤝 Do'stingiz oladi: <b>{net}⭐</b>\n"
+        f"📊 Komissiya: <b>{commission}⭐</b>\n\n"
+        f"🔗 Havola:\n<code>{link}</code>\n\n"
+        f"<i>Havola 24 soat amal qiladi. Agar ishlatilmasa, /cancel_tr_{token} buyrug'i bilan bekor qilishingiz mumkin.</i>"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Bekor qilish", callback_data=f"tr_cancel_{token}")],
+        [InlineKeyboardButton(text="🏠 Bosh sahifa",  callback_data="back_main")],
+    ])
+    if edit:
+        await msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    else:
+        await msg.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("tr_accept_"))
+async def transfer_accept(call: CallbackQuery):
+    token = call.data[len("tr_accept_"):]
+    to_user_id = call.from_user.id
+
+    tr = await get_transfer(token)
+    if tr is None or tr["status"] != "pending":
+        await call.answer("❌ Transfer yaroqsiz yoki allaqachon ishlatilgan.", show_alert=True)
+        return
+    if tr["from_user_id"] == to_user_id:
+        await call.answer("❌ O'z transferingizni qabul qila olmaysiz.", show_alert=True)
+        return
+
+    ok = await use_transfer(token, to_user_id)
+    if not ok:
+        await call.answer("❌ Transfer ishlatib bo'lindi.", show_alert=True)
+        return
+
+    net = tr["net_amount"]
+    await add_balance(to_user_id, net, f"Transfer qabul qilindi: +{net}⭐")
 
     try:
-        await query.message.edit_reply_markup(reply_markup=None)
+        await bot.send_message(
+            tr["from_user_id"],
+            f"✅ Transferingiz qabul qilindi!\n"
+            f"💸 <b>{tr['amount']}⭐</b> jo'natildi.",
+            parse_mode="HTML"
+        )
     except Exception:
         pass
-    _broadcast_status_message_id = None
 
-    await query.message.reply_text(
-        "⛔ Ommaviy xabar to'xtatildi.",
-        reply_markup=get_admin_menu_keyboard(),
+    await call.message.edit_text(
+        f"✅ <b>Qabul qilindi!</b>\n\n"
+        f"💰 Hisobingizga <b>+{net}⭐</b> qo'shildi.",
+        reply_markup=back_kb(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("tr_cancel_"))
+async def transfer_cancel(call: CallbackQuery):
+    token = call.data[len("tr_cancel_"):]
+    user_id = call.from_user.id
+
+    tr = await get_transfer(token)
+    if tr is None:
+        await call.answer("❌ Transfer topilmadi.", show_alert=True)
+        return
+    if tr["from_user_id"] != user_id:
+        await call.answer("❌ Bu sizning transferingiz emas.", show_alert=True)
+        return
+    if tr["status"] != "pending":
+        await call.answer("❌ Bu transfer allaqachon tugagan.", show_alert=True)
+        return
+
+    ok = await cancel_transfer(token, user_id)
+    if not ok:
+        await call.answer("❌ Bekor qilishda xato.", show_alert=True)
+        return
+
+    await add_balance(user_id, tr["amount"], f"Transfer bekor qilindi: +{tr['amount']}⭐")
+    await call.message.edit_text(
+        f"✅ Transfer bekor qilindi.\n"
+        f"💰 <b>+{tr['amount']}⭐</b> qaytarildi.",
+        reply_markup=back_kb(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data == "work_hours")
+async def work_hours_info(call: CallbackQuery):
+    now    = datetime.now(TIMEZONE)
+    status = (
+        "🟢 <b>Hozir ish vaqti!</b> Gift buyurtma bera olasiz."
+        if is_working_hours() else
+        "🔴 <b>Hozir ish vaqti emas.</b>\nSoat 20:00 dan keyin keling!"
+    )
+    await call.message.edit_text(
+        f"⏰ <b>Ish vaqti: 20:00 — 00:00</b>\n\n{status}\n\n"
+        f"🕐 Hozirgi vaqt: <b>{now.strftime('%H:%M')}</b>",
+        reply_markup=back_kb(), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+# ===================== BALANCE =====================
+
+@router.callback_query(F.data == "balance")
+async def show_balance(call: CallbackQuery):
+    user_id   = call.from_user.id
+    balance   = await get_balance(user_id)
+    user      = await get_user(user_id)
+    ref_count = user.get("referral_count", 0) if user else 0
+    bot_info  = await bot.get_me()
+    ref_link  = f"https://t.me/{bot_info.username}?start={user_id}"
+    min_refs  = await get_min_referrals()
+
+    ref_status = (
+        f"✅ Gift olish mumkin (👥 {ref_count}/{min_refs})"
+        if ref_count >= min_refs
+        else f"❌ Gift uchun yana {min_refs - ref_count} ta do'st kerak"
     )
 
+    await call.message.edit_text(
+        f"💰 <b>Balansingiz: {balance}⭐</b>\n\n"
+        f"👥 Taklif qilganlar: <b>{ref_count}/{min_refs} kishi</b>\n"
+        f"{ref_status}\n\n"
+        f"🔗 Referral linkingiz:\n<code>{ref_link}</code>",
+        reply_markup=back_kb(), parse_mode="HTML"
+    )
+    await call.answer()
 
-# ===================== O'CHIRISH =====================
 
-async def admin_delete_menu(update, context):
-    """Admin o'z yuborgan broadcast xabarlarini o'chiradi"""
-    global _admin_sent_messages
-    remember_user(update)
-    user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
-        return
+# ===================== REFERRAL =====================
 
-    msgs = _admin_sent_messages.get(ADMIN_ID, [])
-    if not msgs:
-        await update.message.reply_text(
-            "📭 O'chiriladigan xabar yo'q.\n\n"
-            "Faqat /adminlik orqali yuborilgan xabarlar ko'rinadi.\n"
-            "(Bot qayta ishga tushsa ro'yxat tozalanadi)",
-            reply_markup=get_admin_menu_keyboard(),
-        )
-        return
+@router.callback_query(F.data == "referral")
+async def show_referral(call: CallbackQuery):
+    user_id   = call.from_user.id
+    user      = await get_user(user_id)
+    ref_count = user.get("referral_count", 0) if user else 0
+    ref_stars = await get_setting("referral_stars") or "0.25"
+    balance   = await get_balance(user_id)
+    bot_info  = await bot.get_me()
+    ref_link  = f"https://t.me/{bot_info.username}?start={user_id}"
+    min_refs  = await get_min_referrals()
 
-    lines = ["🗑 Qaysi xabarni o'chirasiz?\n"]
-    for i, m in enumerate(msgs, start=1):
-        lines.append(f"{i}. {m['preview']}...")
-
-    buttons = []
-    for i, m in enumerate(msgs):
-        buttons.append([InlineKeyboardButton(
-            f"{i+1}. {m['preview'][:25]}...",
-            callback_data=f"del_bc:{i}"
-        )])
-    buttons.append([InlineKeyboardButton("🧹 Barchasini o'chirish", callback_data="del_bc:all")])
-    buttons.append([InlineKeyboardButton("❌ Bekor", callback_data="del_bc:cancel")])
-
-    await update.message.reply_text(
-        "\n".join(lines),
-        reply_markup=InlineKeyboardMarkup(buttons),
+    remaining     = max(0, min_refs - ref_count)
+    progress_text = (
+        f"✅ <b>Gift olish huquqingiz bor!</b>"
+        if remaining == 0
+        else f"⏳ Gift olish uchun yana <b>{remaining} ta do'st</b> taklif qiling"
     )
 
+    await call.message.edit_text(
+        f"👥 <b>Referral tizimi</b>\n\n"
+        f"🔗 Sizning linkingiz:\n<code>{ref_link}</code>\n\n"
+        f"🎁 Har bir do'st uchun: <b>+{ref_stars}⭐</b>\n"
+        f"👤 Taklif qilganlar: <b>{ref_count}/{min_refs} kishi</b>\n"
+        f"💰 Balans: <b>{balance}⭐</b>\n\n"
+        f"{progress_text}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text="📤 Do'stlarga yuborish",
+                url=f"https://t.me/share/url?url={ref_link}&text=⭐ Bu bot orqali bepul Gift oling!"
+            )],
+            [InlineKeyboardButton(text="🔙 Ortga", callback_data="back_main")]
+        ]),
+        parse_mode="HTML"
+    )
+    await call.answer()
 
-async def admin_delete_bc_callback(update, context):
-    """O'chirish callback handler"""
-    global _admin_sent_messages
-    query = update.callback_query
-    await query.answer()
 
-    if update.effective_user.id != ADMIN_ID:
+# ===================== TRANSACTIONS =====================
+
+@router.callback_query(F.data == "transactions")
+async def show_transactions(call: CallbackQuery):
+    user_id = call.from_user.id
+    txs     = await transactions.find(
+        {"user_id": user_id}
+    ).sort("created_at", -1).limit(10).to_list(length=10)
+    if not txs:
+        await call.answer("Hozircha transaksiyalar yo'q!", show_alert=True)
+        return
+    text = "📋 <b>So'nggi 10 ta transaksiya:</b>\n\n"
+    for r in txs:
+        sign = "➕" if r["type"] == "credit" else "➖"
+        dt   = r["created_at"].strftime("%Y-%m-%d %H:%M") if r.get("created_at") else ""
+        text += f"{sign} <b>{r['amount']}⭐</b> — {r.get('description', '')}\n<i>{dt}</i>\n\n"
+    await call.message.edit_text(text, reply_markup=back_kb(), parse_mode="HTML")
+    await call.answer()
+
+
+# ===================== CHANNELS =====================
+
+@router.callback_query(F.data == "channels")
+async def show_channels(call: CallbackQuery):
+    await call.answer()
+    await render_channels_menu(call.from_user.id, call.message)
+
+
+@router.callback_query(F.data == "check_sub")
+async def check_all_subs(call: CallbackQuery):
+    """Barcha kanallarni tekshirish."""
+    user_id   = call.from_user.id
+    chs       = await get_channels()
+    sub_stars = float(await get_setting("subscribe_stars") or 0.10)
+
+    if not chs:
+        await call.answer("Kanallar yo'q!", show_alert=True)
         return
 
-    msgs = _admin_sent_messages.get(ADMIN_ID, [])
-    action = query.data.split(":", 1)[1]
+    given_count = 0
+    for ch in chs:
+        channel_id_str = ch["channel_id"]
+        channel_name   = ch["channel_name"]
 
-    if action == "cancel":
-        await query.message.edit_reply_markup(reply_markup=None)
-        return
+        bonus_doc = await channel_bonus.find_one({
+            "user_id": user_id,
+            "channel_id": channel_id_str
+        })
+        if bonus_doc:
+            given_count += 1
+            continue
 
-    if action == "all":
-        deleted = 0
-        for m in msgs:
+        ok = await is_member(channel_id_str, user_id)
+        if ok:
             try:
-                await context.bot.delete_message(
-                    chat_id=m["chat_id"],
-                    message_id=m["msg_id"],
-                )
-                deleted += 1
+                await channel_bonus.insert_one({
+                    "user_id": user_id,
+                    "channel_id": channel_id_str,
+                    "stars_given": sub_stars
+                })
+                await add_balance(user_id, sub_stars, f"Kanal obuna bonusi: {channel_name}")
+                given_count += 1
+            except DuplicateKeyError:
+                given_count += 1
             except Exception as e:
-                logger.warning(f"Xabarni o'chirishda xato: {e}")
-        _admin_sent_messages[ADMIN_ID] = []
-        await query.message.edit_reply_markup(reply_markup=None)
-        await query.message.reply_text(
-            f"🗑 {deleted} ta xabar o'chirildi.",
-            reply_markup=get_admin_menu_keyboard(),
+                logger.error(f"check_all_subs bonus xato: {e}")
+
+    total = len(chs)
+    await call.answer(
+        f"✅ {given_count}/{total} ta kanaldan bonus olindingiz!",
+        show_alert=True
+    )
+    await render_channels_menu(user_id, call.message)
+
+
+@router.callback_query(F.data.startswith("checksub_"))
+async def check_single_sub(call: CallbackQuery):
+    """Bitta kanal tekshirish tugmasi."""
+    user_id        = call.from_user.id
+    channel_id_str = call.data[len("checksub_"):]
+    sub_stars      = float(await get_setting("subscribe_stars") or 0.10)
+
+    ch = await channels.find_one({"channel_id": channel_id_str})
+    if not ch:
+        await call.answer("Kanal topilmadi!", show_alert=True)
+        return
+
+    channel_name = ch["channel_name"]
+
+    bonus_doc = await channel_bonus.find_one({
+        "user_id": user_id,
+        "channel_id": channel_id_str
+    })
+    if bonus_doc:
+        await call.answer(f"✅ {channel_name} — bonus allaqachon olingan", show_alert=True)
+        await render_channels_menu(user_id, call.message)
+        return
+
+    ok = await is_member(channel_id_str, user_id)
+    if not ok:
+        await call.answer(
+            f"❌ {channel_name}\n"
+            f"Avval kanalga obuna bo'ling! 👆",
+            show_alert=True
         )
         return
 
     try:
-        idx = int(action)
-    except ValueError:
+        await channel_bonus.insert_one({
+            "user_id": user_id,
+            "channel_id": channel_id_str,
+            "stars_given": sub_stars
+        })
+        await add_balance(user_id, sub_stars, f"Kanal obuna bonusi: {channel_name}")
+        balance = await get_balance(user_id)
+        await call.answer(
+            f"✅ {channel_name}\n"
+            f"➕ +{sub_stars}⭐ qo'shildi!\n"
+            f"💰 Balans: {balance}⭐",
+            show_alert=True
+        )
+    except DuplicateKeyError:
+        await call.answer(f"✅ {channel_name} — bonus oldin olingan", show_alert=True)
+    except Exception as e:
+        logger.error(f"checksub_ bonus xato: {e}")
+        await call.answer("❌ Xato yuz berdi, qayta urinib ko'ring!", show_alert=True)
+
+    await render_channels_menu(user_id, call.message)
+
+
+# ===================== SUPPORT =====================
+
+@router.callback_query(F.data == "support")
+async def support_menu(call: CallbackQuery):
+    await call.message.edit_text(
+        f"🆘 <b>Yordam / Muammo</b>\n\n"
+        f"Muammo yoki savolingizni yozing, admin tez orada javob beradi.\n\n"
+        f"💬 Guruhimiz: {SUPPORT_GROUP}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✏️ Xabar yozish",   callback_data="support_write")],
+            [InlineKeyboardButton(text="💬 Guruhga o'tish",  url=SUPPORT_GROUP)],
+            [InlineKeyboardButton(text="📢 Bizning kanal",   url="https://t.me/starsChannelpy")],
+            [InlineKeyboardButton(text="🔙 Ortga",           callback_data="back_main")],
+        ]),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data == "support_write")
+async def support_write(call: CallbackQuery, state: FSMContext):
+    user_id          = call.from_user.id
+    allowed, minutes = await check_support_cooldown(user_id)
+    if not allowed:
+        await call.answer(f"⏳ {minutes} daqiqadan keyin yozishingiz mumkin!", show_alert=True)
+        return
+    await state.set_state(UserStates.support_message)
+    await call.message.edit_text(
+        "✏️ <b>Muammongizni yozing</b>\n\nBekor qilish: /start",
+        reply_markup=back_kb("support"), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(UserStates.support_message)
+async def process_support_message(message: Message, state: FSMContext):
+    user_id          = message.from_user.id
+    username         = message.from_user.username or ""
+    full_name        = message.from_user.full_name or ""
+    allowed, minutes = await check_support_cooldown(user_id)
+    if not allowed:
+        await message.answer(f"⏳ {minutes} daqiqadan keyin yozishingiz mumkin!")
+        await state.clear()
+        return
+    uname = f"@{username}" if username else full_name
+    await update_support_cooldown(user_id)
+    await state.clear()
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"🆘 <b>Yordam so'rovi!</b>\n\n"
+            f"👤 {uname}\n"
+            f"🪪 <code>{user_id}</code>\n\n"
+            f"📝 {message.text}",
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        logger.error(f"Admin ga xabar yuborishda xato: {e}")
+    await message.answer(
+        f"✅ Xabaringiz qabul qilindi!\n"
+        f"Admin tez orada javob beradi.\n\n"
+        f"👉 {SUPPORT_GROUP}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💬 Guruhga o'tish", url=SUPPORT_GROUP)],
+            [InlineKeyboardButton(text="🏠 Bosh menyu",     callback_data="back_main")],
+        ]),
+        parse_mode="HTML"
+    )
+
+
+# ===================== GIFT =====================
+
+@router.callback_query(F.data == "buy_gift")
+async def buy_gift_menu(call: CallbackQuery):
+    if not is_working_hours():
+        now = datetime.now(TIMEZONE)
+        await call.answer(
+            f"⏰ Gift olish faqat soat 20:00 — 00:00 da!\nHozir: {now.strftime('%H:%M')}",
+            show_alert=True
+        )
         return
 
-    if 0 <= idx < len(msgs):
-        m = msgs[idx]
+    user_id   = call.from_user.id
+    balance   = await get_balance(user_id)
+    ref_count = await get_referral_count(user_id)
+    min_refs  = await get_min_referrals()
+
+    if ref_count < min_refs:
+        remaining = min_refs - ref_count
+        bot_info  = await bot.get_me()
+        ref_link  = f"https://t.me/{bot_info.username}?start={user_id}"
+        await call.message.edit_text(
+            f"🎁 <b>Gift olish</b>\n\n"
+            f"❌ Gift olish uchun kamida <b>{min_refs} ta do'st</b> taklif qilishingiz kerak!\n\n"
+            f"👥 Siz taklif qilganlar: <b>{ref_count}/{min_refs}</b>\n"
+            f"⏳ Yana <b>{remaining} ta do'st</b> kerak\n\n"
+            f"🔗 Referral linkingiz:\n<code>{ref_link}</code>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(
+                    text="📤 Do'stlarga yuborish",
+                    url=f"https://t.me/share/url?url={ref_link}&text=⭐ Bu bot orqali bepul Gift oling!"
+                )],
+                [InlineKeyboardButton(text="🔙 Ortga", callback_data="back_main")]
+            ]),
+            parse_mode="HTML"
+        )
+        await call.answer()
+        return
+
+    await call.message.edit_text(
+        f"🎁 <b>Gift olish</b>\n\n"
+        f"💰 Balans: <b>{balance}⭐</b>\n"
+        f"👥 Referrallar: <b>{ref_count}/{min_refs}</b> ✅\n\n"
+        f"✅ = Sotib olish mumkin\n"
+        f"❌ = Stars yetarli emas\n\n"
+        f"Qaysi giftni xohlaysiz? 👇",
+        reply_markup=await gifts_keyboard(balance), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("buyg_"))
+async def select_gift(call: CallbackQuery):
+    if not is_working_hours():
+        await call.answer("⏰ Faqat soat 20:00 — 00:00!", show_alert=True)
+        return
+
+    user_id   = call.from_user.id
+    ref_count = await get_referral_count(user_id)
+    min_refs  = await get_min_referrals()
+
+    if ref_count < min_refs:
+        await call.answer(
+            f"❌ Gift olish uchun {min_refs} ta referral kerak!\nSizda: {ref_count} ta",
+            show_alert=True
+        )
+        return
+
+    idx = int(call.data.split("_")[1])
+    if idx >= len(GIFTS):
+        await call.answer("Gift topilmadi!", show_alert=True)
+        return
+
+    gift    = GIFTS[idx]
+    balance = await get_balance(user_id)
+    if balance < gift["stars"]:
+        await call.answer(
+            f"❌ Stars yetarli emas!\nKerak: {gift['stars']}⭐\nBalans: {balance}⭐",
+            show_alert=True
+        )
+        return
+
+    await call.message.edit_text(
+        f"🎁 <b>{gift['emoji']} {gift['name']}</b>\n\n"
+        f"💰 Narxi: <b>{gift['stars']}⭐</b>\n"
+        f"💳 Balansingiz: <b>{balance}⭐</b>\n\n"
+        f"Buyurtma berasizmi?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Ha!", callback_data=f"confirmg_{idx}"),
+                InlineKeyboardButton(text="❌ Yo'q", callback_data="buy_gift")
+            ]
+        ]),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("confirmg_"))
+async def confirm_gift(call: CallbackQuery):
+    if not is_working_hours():
+        await call.answer("⏰ Faqat soat 20:00 — 00:00!", show_alert=True)
+        return
+
+    user_id   = call.from_user.id
+    ref_count = await get_referral_count(user_id)
+    min_refs  = await get_min_referrals()
+
+    if ref_count < min_refs:
+        await call.answer(
+            f"❌ Gift olish uchun {min_refs} ta referral kerak!\nSizda: {ref_count} ta",
+            show_alert=True
+        )
+        return
+
+    if not await check_order_cooldown(user_id):
+        await call.answer("⏳ Iltimos, 15 soniya kuting!", show_alert=True)
+        return
+
+    is_subbed, not_subbed = await check_subscription(user_id)
+    if not is_subbed:
+        names = "\n".join([f"❌ {ch['channel_name']}" for ch in not_subbed])
+        await call.answer(f"❌ Kanallardan chiqib ketgansiz!\n{names}", show_alert=True)
+        return
+
+    idx = int(call.data.split("_")[1])
+    if idx >= len(GIFTS):
+        await call.answer("Gift topilmadi!", show_alert=True)
+        return
+
+    gift    = GIFTS[idx]
+    balance = await get_balance(user_id)
+    if balance < gift["stars"]:
+        await call.answer("❌ Stars yetarli emas!", show_alert=True)
+        return
+
+    user      = await get_user(user_id)
+    username  = user.get("username") or ""
+    full_name = user.get("full_name") or ""
+    uname     = f"@{username}" if username else full_name
+
+    ok = await deduct_balance(user_id, gift["stars"], f"Gift buyurtma: {gift['name']}")
+    if not ok:
+        await call.answer("❌ Stars yetarli emas!", show_alert=True)
+        return
+
+    order_id = await add_order(user_id, username, full_name, gift["name"], gift["emoji"], gift["stars"])
+
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"🔔 <b>Yangi gift buyurtma!</b>\n\n"
+            f"🆔 Buyurtma: <code>{order_id}</code>\n"
+            f"👤 {uname}\n"
+            f"🪪 <code>{user_id}</code>\n"
+            f"🎁 {gift['emoji']} {gift['name']} — {gift['stars']}⭐\n"
+            f"👥 Referrallar: {ref_count}\n"
+            f"🕐 {datetime.now(TIMEZONE).strftime('%H:%M')}\n\n"
+            f"✅ {uname} ga {gift['stars']} stars gifti yuboring!",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(
+                    text="✅ Bajarildi",
+                    callback_data=f"done_order|{order_id}|{user_id}"
+                )]
+            ]),
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        logger.error(f"Admin xabar yuborishda xato: {e}")
+
+    new_balance = await get_balance(user_id)
+    await call.message.edit_text(
+        f"✅ <b>Buyurtmangiz qabul qilindi!</b>\n\n"
+        f"🎁 {gift['emoji']} <b>{gift['name']}</b> — {gift['stars']}⭐\n\n"
+        f"⏳ Admin soat <b>20:00 — 00:00</b> da gift yuboradi.\n\n"
+        f"💰 Qolgan balans: <b>{new_balance}⭐</b>",
+        reply_markup=back_kb(), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("done_order|"))
+async def done_order(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("❌ Ruxsat yo'q!", show_alert=True)
+        return
+    try:
+        _, order_id, user_id_str = call.data.split("|")
+        user_id = int(user_id_str)
+    except Exception:
+        await call.answer("❌ Noto'g'ri format!", show_alert=True)
+        return
+
+    await complete_order(order_id)
+    await admin_log(ADMIN_ID, "complete_order", f"order_id={order_id}, user_id={user_id}")
+    try:
+        await bot.send_message(
+            user_id,
+            "🎉 <b>Giftingiz yuborildi!</b>\n\nAdmin sizga gift yubordi. Tekshiring! ✅",
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+    await call.message.edit_text(
+        call.message.text + "\n\n✅ <b>BAJARILDI</b>",
+        parse_mode="HTML"
+    )
+    await call.answer("✅ Buyurtma bajarildi!")
+
+
+# ===================== PUBG UC EXCHANGE =====================
+
+@router.callback_query(F.data == "exchange_pubg")
+async def exchange_pubg_menu(call: CallbackQuery):
+    user_id  = call.from_user.id
+    balance  = await get_balance(user_id)
+    variants = await get_variants("pubg")
+    if not variants or all(v[0] == 0 for v in variants):
+        await call.answer("Hozircha PUBG UC mavjud emas!", show_alert=True)
+        return
+    buttons = []
+    for i, (stars, uc) in enumerate(variants):
+        if stars <= 0:
+            continue
+        mark = "✅" if balance >= stars else "❌"
+        buttons.append([InlineKeyboardButton(
+            text=f"{mark} {stars}⭐ = {uc} UC",
+            callback_data=f"pubg_buy_{i}"
+        )])
+    buttons.append([InlineKeyboardButton(text="🔙 Ortga", callback_data="back_main")])
+    await call.message.edit_text(
+        f"🎮 <b>PUBG UC sotib olish</b>\n\n"
+        f"💰 Balansingiz: <b>{balance}⭐</b>\n\n"
+        f"✅ = Yetarli | ❌ = Stars kam\n\n"
+        f"Variantni tanlang 👇",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("pubg_buy_"))
+async def pubg_select_variant(call: CallbackQuery, state: FSMContext):
+    try:
+        slot = int(call.data.split("_")[2])
+    except (ValueError, IndexError):
+        await call.answer("❌ Xato!", show_alert=True)
+        return
+    variants = await get_variants("pubg")
+    if slot >= len(variants):
+        await call.answer("Variant topilmadi!", show_alert=True)
+        return
+    stars, uc = variants[slot]
+    if stars <= 0:
+        await call.answer("Bu variant faol emas!", show_alert=True)
+        return
+    balance = await get_balance(call.from_user.id)
+    if balance < stars:
+        await call.answer(f"❌ Stars yetarli emas!\nKerak: {stars}⭐\nBalans: {balance}⭐", show_alert=True)
+        return
+    await state.update_data(pubg_stars=stars, pubg_uc=uc)
+    await state.set_state(UserStates.pubg_id)
+    await call.message.edit_text(
+        f"🎮 <b>{stars}⭐ → {uc} UC</b>\n\n"
+        f"PUBG ID raqamingizni yuboring:\n"
+        f"<i>Masalan: 5123456789</i>\n\n"
+        f"Bekor qilish: /start",
+        reply_markup=back_kb("exchange_pubg"), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(UserStates.pubg_id)
+async def pubg_get_id(message: Message, state: FSMContext):
+    uid = message.text.strip() if message.text else ""
+    if not uid.isdigit() or not (5 <= len(uid) <= 15):
+        await message.answer("❌ PUBG ID faqat raqamlardan iborat bo'lishi kerak (5-15 ta)!\nQaytadan yuboring:")
+        return
+    await state.update_data(pubg_player_id=uid)
+    await state.set_state(UserStates.pubg_nick)
+    await message.answer(
+        f"✅ ID: <code>{uid}</code>\n\n"
+        f"PUBG nicknameingizni yuboring:\n"
+        f"<i>Masalan: ProPlayer123</i>",
+        parse_mode="HTML"
+    )
+
+
+@router.message(UserStates.pubg_nick)
+async def pubg_get_nick(message: Message, state: FSMContext):
+    nick = message.text.strip() if message.text else ""
+    if len(nick) < 3 or len(nick) > 30:
+        await message.answer("❌ Nickname 3-30 ta belgidan iborat bo'lishi kerak!\nQaytadan yuboring:")
+        return
+    data      = await state.get_data()
+    stars     = data["pubg_stars"]
+    uc        = data["pubg_uc"]
+    player_id = data["pubg_player_id"]
+    user_id   = message.from_user.id
+    username  = message.from_user.username or ""
+    full_name = message.from_user.full_name or ""
+    uname     = f"@{username}" if username else full_name
+
+    ok = await deduct_balance(user_id, stars, f"PUBG UC: {stars}⭐ → {uc} UC")
+    if not ok:
+        await state.clear()
+        await message.answer("❌ Stars yetarli emas! Balans o'zgardi.")
+        return
+
+    order_id = await add_exchange_order(
+        user_id, username, full_name, "pubg", stars, uc, player_id, nick
+    )
+    await state.clear()
+
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"🎮 <b>PUBG UC so'rovi!</b>\n\n"
+            f"🆔 Buyurtma: <code>{order_id}</code>\n"
+            f"👤 {uname} | <code>{user_id}</code>\n"
+            f"⭐ {stars}⭐ → <b>{uc} UC</b>\n"
+            f"🆔 PUBG ID: <code>{player_id}</code>\n"
+            f"🎮 Nickname: <b>{nick}</b>\n"
+            f"🕐 {datetime.now(TIMEZONE).strftime('%H:%M')}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="✅ UC yuborildi",
+                    callback_data=f"done_exc|{order_id}|{user_id}"
+                )
+            ]]),
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        logger.error(f"Admin ga PUBG buyurtma yuborishda xato: {e}")
+
+    new_balance = await get_balance(user_id)
+    await message.answer(
+        f"✅ <b>So'rov qabul qilindi!</b>\n\n"
+        f"🎮 <b>{stars}⭐ → {uc} UC</b>\n"
+        f"🆔 PUBG ID: {player_id}\n"
+        f"🎮 Nickname: {nick}\n\n"
+        f"⏳ Admin tez orada UC yuboradi.\n"
+        f"💰 Qolgan balans: <b>{new_balance}⭐</b>",
+        reply_markup=back_kb(), parse_mode="HTML"
+    )
+
+
+@router.callback_query(F.data.startswith("done_exc|"))
+async def done_exchange(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("❌ Ruxsat yo'q!", show_alert=True)
+        return
+    try:
+        parts    = call.data.split("|")
+        order_id = parts[1]
+        user_id  = int(parts[2])
+    except Exception:
+        await call.answer("❌ Noto'g'ri format!", show_alert=True)
+        return
+
+    order = await exchange_orders.find_one({"_id": ObjectId(order_id)})
+    if not order:
+        await call.answer("Buyurtma topilmadi!", show_alert=True)
+        return
+    if order["status"] == "done":
+        await call.answer("Bu buyurtma allaqachon bajarilgan!", show_alert=True)
+        return
+
+    await complete_exchange_order(order_id)
+    await admin_log(ADMIN_ID, "complete_exchange", f"order_id={order_id}, type={order['type']}")
+
+    user_msg = (
+            f"✅ <b>PUBG UC hisobingizga yuborildi!</b>\n\n"
+            f"🎮 {order['stars']}⭐ → <b>{order['amount']} UC</b>\n"
+            f"🆔 ID: {order['detail1']}"
+        )
+    try:
+        await bot.send_message(user_id, user_msg, parse_mode="HTML")
+    except Exception:
+        pass
+    await call.message.edit_text(
+        call.message.text + "\n\n✅ <b>BAJARILDI</b>",
+        parse_mode="HTML"
+    )
+    await call.answer("✅ Bajarildi!")
+
+
+# ===================== ZAYAFKA =====================
+
+@router.callback_query(F.data == "zayafka")
+async def zayafka_menu(call: CallbackQuery, state: FSMContext):
+    user_id = call.from_user.id
+    balance = await get_balance(user_id)
+    await state.set_state(UserStates.zayafka_tg_username)
+    await call.message.edit_text(
+        f"📝 <b>Zayafka yuborish</b>\n\n"
+        f"💰 Balansingiz: <b>{balance}⭐</b>\n\n"
+        f"Gift yuboriladigan Telegram <b>username</b> yoki <b>havolani</b> yuboring:\n"
+        f"<i>Masalan: @username yoki https://t.me/username</i>\n\n"
+        f"Bekor qilish: /cancel",
+        reply_markup=back_kb("back_main"),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(UserStates.zayafka_tg_username)
+async def zayafka_get_username(message: Message, state: FSMContext):
+    text = message.text.strip() if message.text else ""
+    if not text or (not text.startswith("@") and not text.startswith("https://t.me/")):
+        await message.answer(
+            "❌ Noto'g'ri format!\n\n"
+            "Username: <code>@username</code>\n"
+            "yoki havola: <code>https://t.me/username</code>",
+            parse_mode="HTML"
+        )
+        return
+
+    user_id   = message.from_user.id
+    username  = message.from_user.username or ""
+    full_name = message.from_user.full_name or ""
+    uname     = f"@{username}" if username else full_name
+    balance   = await get_balance(user_id)
+
+    await state.clear()
+
+    result = await zayafka_orders.insert_one({
+        "user_id":    user_id,
+        "username":   username,
+        "full_name":  full_name,
+        "tg_target":  text,
+        "balance":    balance,
+        "status":     "pending",
+        "created_at": datetime.now(timezone.utc)
+    })
+    order_id = str(result.inserted_id)
+
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"📝 <b>Yangi Zayafka!</b>\n\n"
+            f"🆔 Buyurtma: <code>{order_id}</code>\n"
+            f"👤 {uname} | <code>{user_id}</code>\n"
+            f"💰 Balans: <b>{balance}⭐</b>\n"
+            f"📨 Yuborish manzili: <b>{text}</b>\n"
+            f"🕐 {datetime.now(TIMEZONE).strftime('%H:%M')}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="✅ Bajarildi",
+                    callback_data=f"done_zayafka|{order_id}|{user_id}"
+                ),
+                InlineKeyboardButton(
+                    text="❌ Rad etish",
+                    callback_data=f"reject_zayafka|{order_id}|{user_id}"
+                ),
+            ]]),
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        logger.error(f"Admin ga zayafka yuborishda xato: {e}")
+
+    await message.answer(
+        f"✅ <b>Zayafkangiz qabul qilindi!</b>\n\n"
+        f"📨 Manzil: <b>{text}</b>\n\n"
+        f"⏳ Admin tez orada ko'rib chiqadi.",
+        reply_markup=back_kb("back_main"),
+        parse_mode="HTML"
+    )
+
+
+@router.callback_query(F.data.startswith("done_zayafka|"))
+async def done_zayafka(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("❌ Ruxsat yo'q!", show_alert=True)
+        return
+    try:
+        _, order_id, user_id_str = call.data.split("|")
+        user_id = int(user_id_str)
+    except Exception:
+        await call.answer("❌ Noto'g'ri format!", show_alert=True)
+        return
+
+    await zayafka_orders.update_one(
+        {"_id": ObjectId(order_id)},
+        {"$set": {"status": "done"}}
+    )
+    await admin_log(ADMIN_ID, "done_zayafka", f"order_id={order_id}, user_id={user_id}")
+
+    try:
+        await bot.send_message(
+            user_id,
+            "✅ <b>Zayafkangiz bajarildi!</b>\n\nAdmin sizning so'rovingizni ko'rib chiqdi.",
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+
+    await call.message.edit_text(
+        call.message.text + "\n\n✅ <b>BAJARILDI</b>",
+        parse_mode="HTML"
+    )
+    await call.answer("✅ Zayafka bajarildi!")
+
+
+@router.callback_query(F.data.startswith("reject_zayafka|"))
+async def reject_zayafka(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("❌ Ruxsat yo'q!", show_alert=True)
+        return
+    try:
+        _, order_id, user_id_str = call.data.split("|")
+        user_id = int(user_id_str)
+    except Exception:
+        await call.answer("❌ Noto'g'ri format!", show_alert=True)
+        return
+
+    await zayafka_orders.update_one(
+        {"_id": ObjectId(order_id)},
+        {"$set": {"status": "rejected"}}
+    )
+    await admin_log(ADMIN_ID, "reject_zayafka", f"order_id={order_id}, user_id={user_id}")
+
+    try:
+        await bot.send_message(
+            user_id,
+            "❌ <b>Zayafkangiz rad etildi.</b>\n\nBatafsil ma'lumot uchun yordam bo'limiga murojaat qiling.",
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+
+    await call.message.edit_text(
+        call.message.text + "\n\n❌ <b>RAD ETILDI</b>",
+        parse_mode="HTML"
+    )
+    await call.answer("❌ Rad etildi!")
+
+
+@router.callback_query(F.data == "admin_zayafka")
+async def admin_zayafka_handler(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    pending = await zayafka_orders.find({"status": "pending"}).sort("created_at", 1).to_list(length=100)
+    if not pending:
+        await call.answer("Kutayotgan zayafkalar yo'q!", show_alert=True)
+        return
+
+    text    = "📋 <b>Kutayotgan zayafkalar:</b>\n\n"
+    buttons = []
+    for o in pending:
+        oid   = str(o["_id"])
+        uname = f"@{o['username']}" if o.get("username") else o.get("full_name", "")
+        text += f"👤 {uname} → {o['tg_target']} | 💰{o.get('balance', 0)}⭐\n"
+        buttons.append([
+            InlineKeyboardButton(text=f"✅ {uname}", callback_data=f"done_zayafka|{oid}|{o['user_id']}"),
+            InlineKeyboardButton(text="❌",           callback_data=f"reject_zayafka|{oid}|{o['user_id']}"),
+        ])
+    buttons.append([InlineKeyboardButton(text="🔙 Ortga", callback_data="admin_panel")])
+
+    await call.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data == "back_main")
+async def back_main(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    user_id = call.from_user.id
+
+    if user_id != ADMIN_ID:
+        is_subbed, not_subbed = await check_subscription(user_id)
+        if not is_subbed:
+            await show_subscription_required(call, not_subbed, is_callback=True)
+            return
+
+    balance   = await get_balance(user_id)
+    ref_stars = await get_setting("referral_stars") or "0.25"
+    sub_stars = await get_setting("subscribe_stars") or "0.10"
+    min_refs  = await get_min_referrals()
+    await call.message.edit_text(
+        f"⭐ <b>Stars Gift Bot</b>\n\n"
+        f"💰 Balansingiz: <b>{balance}⭐</b>\n\n"
+        f"• Do'st taklif → <b>+{ref_stars}⭐</b>\n"
+        f"• Kanal obuna → <b>+{sub_stars}⭐</b>\n"
+        f"• Stars to'pla → 🎁 Gift ol!\n\n"
+        f"⏰ Gift olish vaqti: <b>20:00 — 00:00</b>\n"
+        f"👥 Gift uchun kamida <b>{min_refs} ta referral</b> kerak!",
+        reply_markup=main_menu(user_id), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+# ===================== ADMIN HANDLERS =====================
+
+@router.callback_query(F.data == "admin_panel")
+async def admin_panel(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("❌ Ruxsat yo'q!", show_alert=True)
+        return
+    await call.message.edit_text(
+        "🔧 <b>Admin Panel</b>",
+        reply_markup=admin_keyboard(), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data == "admin_orders")
+async def admin_orders_handler(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    pending = await get_pending_orders()
+    if not pending:
+        await call.answer("Kutayotgan buyurtmalar yo'q!", show_alert=True)
+        return
+    text    = "📦 <b>Kutayotgan buyurtmalar:</b>\n\n"
+    buttons = []
+    for o in pending:
+        oid   = str(o["_id"])
+        uname = f"@{o['username']}" if o.get("username") else o.get("full_name", "")
+        text += f"{uname} — {o['gift_emoji']} {o['gift_name']} ({o['gift_stars']}⭐)\n"
+        buttons.append([InlineKeyboardButton(
+            text=f"✅ {uname} — {o['gift_emoji']} {o['gift_stars']}⭐",
+            callback_data=f"done_order|{oid}|{o['user_id']}"
+        )])
+    buttons.append([InlineKeyboardButton(text="🔙 Ortga", callback_data="admin_panel")])
+    await call.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data == "admin_add_channel")
+async def admin_add_channel_start(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminStates.add_channel_link)
+    await call.message.edit_text(
+        "➕ <b>Kanal qo'shish</b>\n\n"
+        "<b>Ochiq kanal:</b>\n"
+        "<code>https://t.me/kanalnom</code>\n"
+        "→ Bot ID ni o'zi topadi ✅\n\n"
+        "<b>Maxfiy kanal:</b>\n"
+        "<code>https://t.me/+xxxxxxxxxx</code>\n"
+        "→ Keyingi qadamda kanaldan xabar forward qilasiz\n\n"
+        "⚠️ Bot kanalda <b>admin</b> bo'lishi kerak!",
+        reply_markup=back_kb("admin_panel"),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminStates.add_channel_link)
+async def process_add_channel_link(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    link = message.text.strip() if message.text else ""
+    if not link.startswith("https://t.me/"):
+        await message.answer(
+            "❌ Noto'g'ri link!\n\n"
+            "Masalan: <code>https://t.me/kanalnom</code> yoki <code>https://t.me/+xxxxxxxxxx</code>",
+            parse_mode="HTML"
+        )
+        return
+
+    # Ochiq kanal — username orqali ID ni o'zi topadi
+    path = link.replace("https://t.me/", "").strip("/")
+    if not path.startswith("+"):
+        username = f"@{path}"
         try:
-            await context.bot.delete_message(
-                chat_id=m["chat_id"],
-                message_id=m["msg_id"],
-            )
-            _admin_sent_messages[ADMIN_ID].pop(idx)
-            await query.message.edit_reply_markup(reply_markup=None)
-            await query.message.reply_text(
-                f"✅ Xabar o'chirildi.",
-                reply_markup=get_admin_menu_keyboard(),
+            chat = await bot.get_chat(username)
+            channel_id = str(chat.id)
+            name       = chat.title or path
+            await add_channel(channel_id, name, link)
+            await admin_log(ADMIN_ID, "add_channel", f"id={channel_id}, name={name}")
+            await state.clear()
+            await message.answer(
+                f"✅ <b>Kanal qo'shildi!</b>\n\n"
+                f"📢 <b>{name}</b>\n"
+                f"🆔 <code>{channel_id}</code>",
+                reply_markup=admin_keyboard(), parse_mode="HTML"
             )
         except Exception as e:
-            await query.message.edit_reply_markup(reply_markup=None)
-            await query.message.reply_text(
-                f"⚠️ O'chirishda xato: {e}\n"
-                "(Xabar juda eski bo'lishi mumkin — Telegram 48 soatdan eski xabarlarni o'chirishga ruxsat bermaydi)",
-                reply_markup=get_admin_menu_keyboard(),
+            logger.warning(f"get_chat xato {username}: {e}")
+            await message.answer(
+                "❌ Bot kanalda <b>admin</b> emas yoki kanal topilmadi!\n\n"
+                "Bot kanalga admin qiling, keyin qaytadan urinib ko'ring.",
+                reply_markup=back_kb("admin_panel"), parse_mode="HTML"
             )
-    else:
-        await query.message.edit_reply_markup(reply_markup=None)
-
-
-# ===================== ADMIN HELP & STAT =====================
-
-async def admin_help(update, context):
-    remember_user(update)
-    user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+            await state.clear()
         return
 
-    help_text = (
-        "Admin buyruqlari:\n\n"
-        "Kino qo'shish:\n"
-        "  Video yoki fayl yuboring — kod, nom, sifat, til so'raladi\n\n"
-        "Tahrirlash:\n"
-        "  /edit — kino ma'lumotlarini yangilash\n\n"
-        "O'chirish:\n"
-        "  /delete <kod> — kinoni bazadan o'chirish\n\n"
-        "Jildlar:\n"
-        "  /jild — yangi jild yaratish\n\n"
-        "Seriallar:\n"
-        "  /seriallist — barcha serial diapazonlarini ko'rish\n\n"
-        "Statistika:\n"
-        "  /foydalanuvchi 777 — foydalanuvchilar soni\n"
-        "  /stat — bot statistikasi\n"
-        "  /top — eng ko'p ko'rilgan 20 ta kino\n\n"
-        "Ommaviy xabar:\n"
-        "  /adminlik — matn, media (rasm/GIF/video), tugma qo'shish, yuborish\n"
-        "  /ochirish — yuborilgan xabarlarni o'chirish\n\n"
-        "Sevimlilar:\n"
-        "  /sevimli — o'z sevimlilar ro'yxatini ko'rish"
+    # Maxfiy kanal — kanaldan xabar forward kerak
+    await state.update_data(channel_link=link)
+    await state.set_state(AdminStates.add_channel_id)
+    await message.answer(
+        "✅ Link saqlandi!\n\n"
+        "Endi <b>kanaldan istalgan xabarni</b> shu yerga <b>forward</b> qiling:\n\n"
+        "📌 Kanalga kiring → xabarni bosib ushlab turing → Forward → bu chatga yuboring",
+        parse_mode="HTML"
     )
 
-    await update.message.reply_text(help_text, reply_markup=get_admin_menu_keyboard())
 
-
-async def admin_stat(update, context):
-    remember_user(update)
-    user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+@router.message(AdminStates.add_channel_id)
+async def process_add_channel_id(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
         return
 
-    try:
-        total_users = get_tracked_user_count()
-        total_movies = run_db(lambda col: col.count_documents({}))
-        total_folders = run_folders_db(lambda col: col.count_documents({}))
-        total_series = run_series_db(lambda col: col.count_documents({}))
-        last_code, next_code = get_last_and_next_movie_code()
-    except Exception:
-        logger.exception("Statistikani olishda xato")
-        await reply_service_unavailable(update)
+    # Forward qilingan xabardan kanal ID ni olish
+    channel_id = None
+    name       = None
+
+    if message.forward_from_chat:
+        channel_id = str(message.forward_from_chat.id)
+        name       = message.forward_from_chat.title or channel_id
+    elif message.forward_origin and hasattr(message.forward_origin, "chat"):
+        channel_id = str(message.forward_origin.chat.id)
+        name       = message.forward_origin.chat.title or channel_id
+
+    if not channel_id:
+        await message.answer(
+            "❌ Kanal xabari topilmadi!\n\n"
+            "Kanaldan xabarni <b>forward</b> qiling.\n"
+            "Agar kanal <b>content protection</b> yoqilgan bo'lsa — o'chiring, forward qiling, qaytadan yoqing.",
+            parse_mode="HTML"
+        )
         return
 
-    await update.message.reply_text(
-        f"Bot statistikasi:\n\n"
-        f"Foydalanuvchilar: {total_users} ta\n"
-        f"Kinolar: {total_movies} ta\n"
-        f"Jildlar: {total_folders} ta\n"
-        f"Serial diapazonlari: {total_series} ta\n"
-        f"Oxirgi kiritilgan kod: {last_code}\n"
-        f"Keyingi tavsiya kod: {next_code}"
+    data = await state.get_data()
+    link = data.get("channel_link", "")
+    await add_channel(channel_id, name, link)
+    await admin_log(ADMIN_ID, "add_channel", f"id={channel_id}, name={name}")
+    await state.clear()
+    await message.answer(
+        f"✅ <b>Kanal qo'shildi!</b>\n\n"
+        f"📢 <b>{name}</b>\n"
+        f"🆔 <code>{channel_id}</code>",
+        reply_markup=admin_keyboard(), parse_mode="HTML"
     )
 
 
-# ===================== VIDEO/DOCUMENT QABUL QILISH =====================
-
-async def handle_video(update, context):
-    user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+@router.callback_query(F.data == "admin_remove_channel")
+async def admin_remove_channel_handler(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
         return
-
-    context.user_data["file_id"] = update.message.video.file_id
-    context.user_data["file_type"] = "video"
-
-    try:
-        existing_movie = get_movie_by_file_id(context.user_data["file_id"])
-    except Exception:
-        logger.exception("Dublikat videoni tekshirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return ConversationHandler.END
-
-    if existing_movie:
-        await update.message.reply_text(
-            f"⚠️ Bu fayl allaqachon bazada bor.\n"
-            f"Kod: {existing_movie['code']}\n"
-            f"Nom: {existing_movie['nom']}\n\n"
-            f"Boshqa kino faylini yuboring."
-        )
-        return ConversationHandler.END
-
-    duration_seconds = update.message.video.duration or 0
-    if duration_seconds > 0:
-        auto_vaqt = seconds_to_hhmmss(duration_seconds)
-        context.user_data["vaqt"] = auto_vaqt
-        context.user_data["vaqt_auto"] = True
-    else:
-        context.user_data["vaqt"] = DEFAULT_VAQT
-        context.user_data["vaqt_auto"] = False
-
-    context.user_data.pop("vaqt_draft", None)
-    context.user_data.pop("vaqt_locked", None)
-
-    try:
-        last_code, next_code = get_last_and_next_movie_code()
-    except Exception:
-        last_code, next_code = "?", "?"
-
-    vaqt_info = f"\n⏱️ Davomiylik avtomatik aniqlandi: {context.user_data['vaqt']}" if context.user_data["vaqt_auto"] else ""
-
-    await update.message.reply_text(
-        f"Oxirgi kiritilgan kod: {last_code}\n"
-        f"Tavsiya etilayotgan kod: {next_code}{vaqt_info}\n\n"
-        f"Kodini kiriting yoki quyidagi tugmani bosing:",
-        reply_markup=get_kod_suggestion_keyboard(next_code),
-    )
-    return KOD_VAQT
-
-
-async def handle_document(update, context):
-    user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+    chs = await get_channels()
+    if not chs:
+        await call.answer("Kanallar yo'q!", show_alert=True)
         return
-
-    context.user_data["file_id"] = update.message.document.file_id
-    context.user_data["file_type"] = "document"
-    context.user_data["vaqt_auto"] = False
-    context.user_data.pop("vaqt_draft", None)
-    context.user_data.pop("vaqt_locked", None)
-
-    try:
-        existing_movie = get_movie_by_file_id(context.user_data["file_id"])
-    except Exception:
-        logger.exception("Dublikat faylni tekshirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return ConversationHandler.END
-
-    if existing_movie:
-        await update.message.reply_text(
-            f"⚠️ Bu fayl allaqachon bazada bor.\n"
-            f"Kod: {existing_movie['code']}\n"
-            f"Nom: {existing_movie['nom']}\n\n"
-            f"Boshqa kino faylini yuboring."
-        )
-        return ConversationHandler.END
-
-    try:
-        last_code, next_code = get_last_and_next_movie_code()
-    except Exception:
-        last_code, next_code = "?", "?"
-
-    await update.message.reply_text(
-        f"Oxirgi kiritilgan kod: {last_code}\n"
-        f"Tavsiya etilayotgan kod: {next_code}\n\n"
-        f"Kodini kiriting yoki quyidagi tugmani bosing:",
-        reply_markup=get_kod_suggestion_keyboard(next_code),
-    )
-    return KOD_VAQT
-
-
-# ===================== CONVERSATION STATES =====================
-
-async def get_kod_vaqt(update, context):
-    d = context.user_data
-    raw = update.message.text.strip()
-
-    if raw == KEEP_PREVIOUS_TEXT:
-        try:
-            _, next_code = get_last_and_next_movie_code()
-        except Exception:
-            next_code = "?"
-        await update.message.reply_text(
-            "Kodini kiriting yoki tavsiyani tanlang:",
-            reply_markup=get_kod_suggestion_keyboard(next_code),
-        )
-        return KOD_VAQT
-
-    code = raw
-    if not code or not code.isdigit():
-        try:
-            _, next_code = get_last_and_next_movie_code()
-        except Exception:
-            next_code = "?"
-        await update.message.reply_text(
-            f"Kod faqat raqamlardan iborat bo'lsin.\n"
-            f"Tavsiya: {next_code}",
-            reply_markup=get_kod_suggestion_keyboard(next_code),
-        )
-        return KOD_VAQT
-
-    try:
-        exists = movie_exists(code)
-    except Exception:
-        logger.exception("Kino kodini tekshirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return ConversationHandler.END
-
-    if exists:
-        try:
-            _, next_code = get_last_and_next_movie_code()
-        except Exception:
-            next_code = "?"
-        await update.message.reply_text(
-            f"⚠️ {code} kodi allaqachon mavjud! Boshqa kod kiriting.\n"
-            f"Tavsiya: {next_code}",
-            reply_markup=get_kod_suggestion_keyboard(next_code),
-        )
-        return KOD_VAQT
-
-    d["kod"] = code
-    await update.message.reply_text(
-        "Kino nomini kiriting:",
-        reply_markup=ReplyKeyboardRemove(),
-    )
-    return NOM
-
-
-async def get_nom(update, context):
-    context.user_data["nom"] = update.message.text.strip()
-    await update.message.reply_text(
-        "Sifatini tanlang yoki qo'lda yozing:",
-        reply_markup=get_sifat_keyboard(),
-    )
-    return SIFAT
-
-
-async def get_sifat(update, context):
-    raw = update.message.text.strip()
-    if raw == KEEP_PREVIOUS_TEXT:
-        context.user_data["sifat"] = context.user_data.get("last_sifat") or DEFAULT_SIFAT
-    else:
-        context.user_data["sifat"] = raw or DEFAULT_SIFAT
-
-    await update.message.reply_text(
-        "Tilini tanlang yoki qo'lda yozing:",
-        reply_markup=get_til_keyboard(),
-    )
-    return TIL
-
-
-async def get_til(update, context):
-    d = context.user_data
-    raw = update.message.text.strip()
-    if raw == KEEP_PREVIOUS_TEXT:
-        d["til"] = d.get("last_til") or DEFAULT_TIL
-    else:
-        value = raw
-        for prefix in ["🇺🇿 ", "🇷🇺 ", "🇬🇧 "]:
-            if value.startswith(prefix):
-                value = value[len(prefix):]
-                break
-        d["til"] = value or DEFAULT_TIL
-
-    if d.get("vaqt_auto"):
-        await send_confirm_prompt(update, d)
-        return CONFIRM
-    else:
-        await update.message.reply_text(
-            "Davomiyligini kiriting (masalan: 1:57:36 yoki shunchaki tire - ):",
-            reply_markup=ReplyKeyboardRemove(),
-        )
-        return VAQT
-
-
-async def get_vaqt(update, context):
-    d = context.user_data
-    d["vaqt"] = update.message.text.strip() or DEFAULT_VAQT
-    await send_confirm_prompt(update, d)
-    return CONFIRM
-
-
-async def confirm_save(update, context):
-    choice = update.message.text.strip()
-    if choice == CONFIRM_CANCEL_TEXT:
-        await update.message.reply_text("❌ Bekor qilindi.", reply_markup=ReplyKeyboardRemove())
-        return ConversationHandler.END
-    if choice != CONFIRM_SAVE_TEXT:
-        await update.message.reply_text("Iltimos, tugmadan birini tanlang: ✅ Saqlash yoki ❌ Bekor qilish.")
-        return CONFIRM
-
-    d = context.user_data
-    code = d["kod"]
-    data = {
-        "type": d["file_type"],
-        "file_id": d["file_id"],
-        "nom": d["nom"],
-        "sifat": d["sifat"],
-        "til": d["til"],
-        "vaqt": d["vaqt"],
-    }
-    try:
-        save_movie(code, data)
-    except Exception:
-        logger.exception("Kinoni saqlashda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return ConversationHandler.END
-
-    d["last_sifat"] = d["sifat"]
-    d["last_til"] = d["til"]
-    d["last_vaqt"] = d["vaqt"]
-    d.pop("vaqt_locked", None)
-    d.pop("vaqt_draft", None)
-    d.pop("vaqt_auto", None)
-
-    await update.message.reply_text(
-        "📁 Jildga saqlashni xohlaysizmi?",
-        reply_markup=get_folder_choice_keyboard(),
-    )
-    return FOLDER_CHOICE
-
-
-async def finish_movie_save(update, context, folder_note=None):
-    d = context.user_data
-    note_text = f"\n{folder_note}\n" if folder_note else "\n"
-    await update.message.reply_text(
-        f"✅ Saqlandi.\n\n"
-        f"Kod: {d['kod']}\n"
-        f"Nom: {d['nom']}\n"
-        f"Sifat: {d['sifat']}\n"
-        f"Til: {d['til']}\n"
-        f"Davomiylik: {d['vaqt']}\n"
-        f"{note_text}"
-        f"Keyingi kino uchun yana video yoki fayl yuboring.",
-        reply_markup=ReplyKeyboardRemove(),
-    )
-    return ConversationHandler.END
-
-
-def get_part_number_in_movies(movies, code):
-    for idx, movie in enumerate(movies, start=1):
-        if movie["code"] == code:
-            return idx
-    return None
-
-
-async def save_to_folder_and_finish(update, context, folder_name):
-    d = context.user_data
-    code = d["kod"]
-    try:
-        add_movie_to_folder(folder_name, code)
-        movies = get_movies_for_folder(folder_name)
-    except Exception:
-        logger.exception("Jildga kinoni saqlashda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return ConversationHandler.END
-
-    part_number = get_part_number_in_movies(movies, code)
-    if part_number is None:
-        folder_note = f"Jild: {folder_name}"
-    else:
-        folder_note = f"Jild: {folder_name}\nQism: {part_number}/{len(movies)}"
-    return await finish_movie_save(update, context, folder_note=folder_note)
-
-
-async def handle_folder_choice(update, context):
-    choice = update.message.text.strip()
-    if choice == FOLDER_SKIP_TEXT:
-        return await finish_movie_save(update, context)
-
-    if choice == FOLDER_CREATE_TEXT:
-        await update.message.reply_text(
-            "Yangi jild nomini yozing:",
-            reply_markup=ReplyKeyboardRemove(),
-        )
-        return FOLDER_CREATE
-
-    if choice == FOLDER_ADD_EXISTING_TEXT:
-        try:
-            folder_names = get_all_folder_names()
-        except Exception:
-            logger.exception("Jildlar ro'yxatini olishda xato yuz berdi")
-            await reply_service_unavailable(update)
-            return ConversationHandler.END
-        if not folder_names:
-            await update.message.reply_text(
-                "Hali jildlar yo'q. Avval yangi jild yarating yoki oddiy saqlang.",
-                reply_markup=get_folder_choice_keyboard(),
-            )
-            return FOLDER_CHOICE
-        await update.message.reply_text(
-            "Jildni tanlang:",
-            reply_markup=build_folder_list_keyboard(folder_names),
-        )
-        return FOLDER_PICK
-
-    await update.message.reply_text(
-        "Iltimos, tugmalardan birini tanlang.",
-        reply_markup=get_folder_choice_keyboard(),
-    )
-    return FOLDER_CHOICE
-
-
-async def handle_folder_create(update, context):
-    folder_name = update.message.text.strip()
-    if not folder_name:
-        await update.message.reply_text("Jild nomi bo'sh bo'lmasin. Qayta kiriting:")
-        return FOLDER_CREATE
-    try:
-        exists = folder_exists_by_name(folder_name)
-    except Exception:
-        logger.exception("Jild nomini tekshirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return ConversationHandler.END
-    if exists:
-        await update.message.reply_text(
-            "⚠️ Bu nomli jild bor. Boshqa nom kiriting yoki mavjud jildga qo'shishdan foydalaning:"
-        )
-        return FOLDER_CREATE
-    return await save_to_folder_and_finish(update, context, folder_name)
-
-
-async def handle_folder_pick(update, context):
-    value = update.message.text.strip()
-    if value == FOLDER_BACK_TEXT:
-        await update.message.reply_text(
-            "Jildga saqlashni xohlaysizmi?",
-            reply_markup=get_folder_choice_keyboard(),
-        )
-        return FOLDER_CHOICE
-    if value == FOLDER_SKIP_TEXT:
-        return await finish_movie_save(update, context)
-    try:
-        folder_names = get_all_folder_names()
-    except Exception:
-        logger.exception("Jildlar ro'yxatini tekshirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return ConversationHandler.END
-    if value not in folder_names:
-        await update.message.reply_text(
-            "Ro'yxatdan jild tanlang.",
-            reply_markup=build_folder_list_keyboard(folder_names),
-        )
-        return FOLDER_PICK
-    return await save_to_folder_and_finish(update, context, value)
-
-
-# ===================== JILD =====================
-
-async def jild_start(update, context):
-    remember_user(update)
-    user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
-        return ConversationHandler.END
-
-    context.user_data["jild_codes"] = []
-    await update.message.reply_text(
-        "Jild yaratish boshlandi.\n"
-        "Kino kodlarini yuboring (masalan: 9 yoki 9 10 11 yoki 9-16).\n"
-        f"Tayyor bo'lganda {JILD_FINISH_TEXT} tugmasini bosing.",
-        reply_markup=get_jild_codes_keyboard(),
-    )
-    return JILD_CODES
-
-
-async def jild_get_codes(update, context):
-    value = update.message.text.strip()
-    d = context.user_data
-    current_codes = set(d.get("jild_codes", []))
-
-    if value == JILD_CLEAR_TEXT:
-        d["jild_codes"] = []
-        await update.message.reply_text(
-            "Kodlar ro'yxati tozalandi. Yangi kodlarni yuboring.",
-            reply_markup=get_jild_codes_keyboard(),
-        )
-        return JILD_CODES
-
-    if value == JILD_FINISH_TEXT:
-        if not current_codes:
-            await update.message.reply_text(
-                "Hali birorta kod kiritilmadi. Avval kod yuboring.",
-                reply_markup=get_jild_codes_keyboard(),
-            )
-            return JILD_CODES
-        d["jild_codes"] = sort_codes_for_folder(list(current_codes))
-        await update.message.reply_text(
-            "Endi jild nomini yozing:",
-            reply_markup=ReplyKeyboardRemove(),
-        )
-        return JILD_NAME
-
-    parsed_codes, invalid_tokens = parse_codes_input(value)
-    if not parsed_codes and invalid_tokens:
-        await update.message.reply_text(
-            f"Noto'g'ri qiymat(lar): {', '.join(invalid_tokens)}\n"
-            "To'g'ri misol: 9 yoki 9 10 11 yoki 9-16",
-            reply_markup=get_jild_codes_keyboard(),
-        )
-        return JILD_CODES
-    if not parsed_codes:
-        await update.message.reply_text(
-            "Kodlarni kiriting.",
-            reply_markup=get_jild_codes_keyboard(),
-        )
-        return JILD_CODES
-
-    try:
-        existing_codes = set(get_existing_movie_codes(parsed_codes))
-    except Exception:
-        logger.exception("Jild uchun kodlarni tekshirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return ConversationHandler.END
-
-    missing_codes = [code for code in parsed_codes if code not in existing_codes]
-    new_codes = [code for code in parsed_codes if code in existing_codes and code not in current_codes]
-    current_codes.update(existing_codes)
-    d["jild_codes"] = sort_codes_for_folder(list(current_codes))
-
-    message_lines = [
-        f"✅ Qo'shildi: {len(new_codes)} ta",
-        f"Jami yig'ilgan kodlar: {len(d['jild_codes'])} ta",
-        f"Ro'yxat: {format_codes_for_text(d['jild_codes'])}",
+    buttons = [
+        [InlineKeyboardButton(
+            text=f"🗑 {ch['channel_name']}",
+            callback_data=f"delch_{ch['channel_id']}"
+        )]
+        for ch in chs
     ]
-    if missing_codes:
-        message_lines.append(f"⚠️ Topilmagan kodlar: {', '.join(missing_codes)}")
-    if invalid_tokens:
-        message_lines.append(f"⚠️ Noto'g'ri qiymat(lar): {', '.join(invalid_tokens)}")
-    message_lines.append(f"Tayyor bo'lsa {JILD_FINISH_TEXT} tugmasini bosing.")
-    await update.message.reply_text(
-        "\n".join(message_lines),
-        reply_markup=get_jild_codes_keyboard(),
+    buttons.append([InlineKeyboardButton(text="🔙 Ortga", callback_data="admin_panel")])
+    await call.message.edit_text(
+        "➖ <b>Qaysi kanalni o'chirish?</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="HTML"
     )
-    return JILD_CODES
+    await call.answer()
 
 
-async def jild_get_name(update, context):
-    folder_name = update.message.text.strip()
-    if not folder_name:
-        await update.message.reply_text("Jild nomi bo'sh bo'lmasin. Qayta yozing:")
-        return JILD_NAME
+@router.callback_query(F.data.startswith("rm_ch_"))
+async def rm_channel_from_alert(call: CallbackQuery):
+    """Health alert xabaridagi tezkor o'chirish tugmasi."""
+    if call.from_user.id != ADMIN_ID:
+        return
+    channel_id = call.data[len("rm_ch_"):]
+    ch = await channels.find_one({"channel_id": channel_id})
+    ch_name = ch["channel_name"] if ch else channel_id
+    await remove_channel(channel_id)
+    await admin_log(ADMIN_ID, "remove_channel", f"id={channel_id} (health alert)")
+    await call.message.edit_text(
+        f"✅ <b>{ch_name}</b> kanali ro'yxatdan o'chirildi.",
+        parse_mode="HTML"
+    )
+    await call.answer("✅ O'chirildi!")
 
-    d = context.user_data
-    codes = d.get("jild_codes", [])
-    if not codes:
-        await update.message.reply_text(
-            "Kodlar topilmadi. /jild buyrug'ini qayta ishga tushiring.",
-            reply_markup=ReplyKeyboardRemove(),
+
+@router.callback_query(F.data.startswith("delch_"))
+async def delete_channel(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    channel_id = call.data[6:]
+    await remove_channel(channel_id)
+    await admin_log(ADMIN_ID, "remove_channel", f"id={channel_id}")
+    await call.answer("✅ O'chirildi!", show_alert=True)
+    chs = await get_channels()
+    if not chs:
+        await call.message.edit_text("✅ Barcha kanallar o'chirildi.", reply_markup=admin_keyboard())
+        return
+    buttons = [
+        [InlineKeyboardButton(text=f"🗑 {ch['channel_name']}", callback_data=f"delch_{ch['channel_id']}")]
+        for ch in chs
+    ]
+    buttons.append([InlineKeyboardButton(text="🔙 Ortga", callback_data="admin_panel")])
+    await call.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@router.callback_query(F.data == "admin_set_referral")
+async def admin_set_referral(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    current = await get_setting("referral_stars")
+    await state.set_state(AdminStates.set_referral_stars)
+    await call.message.edit_text(
+        f"⭐ <b>Referral stars</b>\n\nHozirgi: <b>{current}⭐</b>\n\nYangi miqdor kiriting:",
+        reply_markup=back_kb("admin_panel"), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminStates.set_referral_stars)
+async def process_referral_stars(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    try:
+        val = float(message.text.strip())
+        if val < 0:
+            raise ValueError
+        await set_setting("referral_stars", val)
+        await admin_log(ADMIN_ID, "set_referral_stars", str(val))
+        await state.clear()
+        await message.answer(
+            f"✅ Referral stars: <b>{val}⭐</b>",
+            reply_markup=admin_keyboard(), parse_mode="HTML"
         )
-        return ConversationHandler.END
-
-    try:
-        existed_before = folder_exists_by_name(folder_name)
-        add_movies_to_folder(folder_name, codes)
-        folder_movies = get_movies_for_folder(folder_name)
     except Exception:
-        logger.exception("Jildni saqlashda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return ConversationHandler.END
-
-    d.pop("jild_codes", None)
-    action_text = "yangilandi" if existed_before else "yaratildi"
-    await update.message.reply_text(
-        f"✅ Jild {action_text}.\n"
-        f"Nomi: {folder_name}\n"
-        f"Jilddagi kinolar: {len(folder_movies)} ta\n"
-        f"Kodlar: {format_codes_for_text([movie['code'] for movie in folder_movies])}",
-        reply_markup=ReplyKeyboardRemove(),
-    )
-    return ConversationHandler.END
+        await message.answer("❌ To'g'ri raqam kiriting! Masalan: 0.25")
 
 
-async def cancel(update, context):
-    await update.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
-    return ConversationHandler.END
-
-
-# ===================== EDIT =====================
-
-async def edit_start(update, context):
-    remember_user(update)
-    user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+@router.callback_query(F.data == "admin_set_subscribe")
+async def admin_set_subscribe(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
         return
-    await update.message.reply_text("Tahrirlash uchun kino kodini kiriting:")
-    return EDIT_KOD
-
-
-async def edit_get_kod(update, context):
-    code = update.message.text.strip()
-    try:
-        data = get_movie(code)
-    except Exception:
-        logger.exception("Kinoni qidirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return ConversationHandler.END
-    if not data:
-        await update.message.reply_text(f"❌ {code} kodli kino topilmadi.")
-        return ConversationHandler.END
-    context.user_data['edit_code'] = code
-    context.user_data['current_data'] = data
-    await update.message.reply_text(
-        f"Joriy ma'lumotlar:\n"
-        f"Nom: {data['nom']}\n"
-        f"Sifat: {data['sifat']}\n"
-        f"Til: {data['til']}\n"
-        f"Davomiylik: {data['vaqt']}\n\n"
-        f"Yangi nomni kiriting (bo'sh qoldiring saqlash uchun):"
+    current = await get_setting("subscribe_stars")
+    await state.set_state(AdminStates.set_subscribe_stars)
+    await call.message.edit_text(
+        f"⭐ <b>Obuna stars</b>\n\nHozirgi: <b>{current}⭐</b>\n\nYangi miqdor kiriting:",
+        reply_markup=back_kb("admin_panel"), parse_mode="HTML"
     )
-    return EDIT_NOM
+    await call.answer()
 
 
-async def edit_get_nom(update, context):
-    new_nom = update.message.text.strip()
-    if new_nom:
-        context.user_data['nom'] = new_nom
+@router.message(AdminStates.set_subscribe_stars)
+async def process_subscribe_stars(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    try:
+        val = float(message.text.strip())
+        if val < 0:
+            raise ValueError
+        await set_setting("subscribe_stars", val)
+        await admin_log(ADMIN_ID, "set_subscribe_stars", str(val))
+        await state.clear()
+        await message.answer(
+            f"✅ Obuna stars: <b>{val}⭐</b>",
+            reply_markup=admin_keyboard(), parse_mode="HTML"
+        )
+    except Exception:
+        await message.answer("❌ To'g'ri raqam kiriting! Masalan: 0.10")
+
+
+@router.callback_query(F.data == "admin_set_min_refs")
+async def admin_set_min_refs(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    current = await get_min_referrals()
+    await state.set_state(AdminStates.set_min_referrals)
+    await call.message.edit_text(
+        f"👥 <b>Minimum referral soni</b>\n\n"
+        f"Hozirgi: <b>{current} ta</b>\n\n"
+        f"Gift olish uchun kerakli minimum referral sonini kiriting:\n"
+        f"(0 kiritsangiz — referral sharti bo'lmaydi)",
+        reply_markup=back_kb("admin_panel"), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminStates.set_min_referrals)
+async def process_min_referrals(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    try:
+        val = int(message.text.strip())
+        if val < 0:
+            raise ValueError
+        await set_setting("min_referrals", val)
+        await admin_log(ADMIN_ID, "set_min_referrals", str(val))
+        await state.clear()
+        text = f"✅ Min referral: <b>{val} ta</b>" if val > 0 else "✅ Referral sharti <b>o'chirildi</b>"
+        await message.answer(text, reply_markup=admin_keyboard(), parse_mode="HTML")
+    except Exception:
+        await message.answer("❌ To'g'ri son kiriting! Masalan: 3")
+
+
+@router.callback_query(F.data == "admin_exc_orders")
+async def admin_exc_orders_handler(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    pending = await get_pending_exchange_orders()
+    if not pending:
+        await call.answer("Kutayotgan almashtirish yo'q!", show_alert=True)
+        return
+    text    = "💱 <b>Kutayotgan almashtirish buyurtmalari:</b>\n\n"
+    buttons = []
+    for o in pending:
+        oid   = str(o["_id"])
+        uname = f"@{o['username']}" if o.get("username") else o.get("full_name", "")
+        label = f"🎮 {uname} — {o['stars']}⭐ → {o['amount']} UC"
+        text += f"🎮 {uname} | {o['stars']}⭐ → {o['amount']} UC | ID: {o['detail1']} ({o['detail2']})\n"
+        buttons.append([InlineKeyboardButton(
+            text=f"✅ {label}",
+            callback_data=f"done_exc|{oid}|{o['user_id']}"
+        )])
+    buttons.append([InlineKeyboardButton(text="🔙 Ortga", callback_data="admin_panel")])
+    await call.message.edit_text(
+        text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+def _variants_keyboard(vtype: str, variants: list, back_cb: str) -> InlineKeyboardMarkup:
+    unit = "UC"
+    buttons = []
+    for i, (stars, amount) in enumerate(variants):
+        label = f"Slot {i+1}: {stars}⭐ = {amount:,} {unit}" if stars > 0 else f"Slot {i+1}: (bo'sh)"
+        buttons.append([InlineKeyboardButton(text=f"✏️ {label}", callback_data=f"{vtype}_slot_{i}")])
+    buttons.append([InlineKeyboardButton(text="🔙 Ortga", callback_data=back_cb)])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+@router.callback_query(F.data == "admin_pubg_config")
+async def admin_pubg_config(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    variants = await get_variants("pubg")
+    await call.message.edit_text(
+        "🎮 <b>PUBG UC variantlarini sozlash</b>\n\n"
+        "O'zgartirish uchun slotga bosing:",
+        reply_markup=_variants_keyboard("pubg", variants, "admin_panel"),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("pubg_slot_"))
+async def pubg_slot_edit(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    try:
+        slot = int(call.data.split("_")[2])
+    except (ValueError, IndexError):
+        await call.answer("❌ Xato!", show_alert=True)
+        return
+    variants = await get_variants("pubg")
+    cur = variants[slot] if slot < len(variants) else [0, 0]
+    await state.update_data(edit_vtype="pubg", edit_slot=slot)
+    await state.set_state(AdminStates.set_pubg_variant)
+    await call.message.edit_text(
+        f"🎮 <b>PUBG Slot {slot+1}</b>\n\n"
+        f"Hozirgi: <b>{cur[0]}⭐ = {cur[1]} UC</b>\n\n"
+        f"Yangi qiymatni kiriting:\n"
+        f"<code>stars uc_miqdor</code>\n"
+        f"Masalan: <code>15 5</code>\n\n"
+        f"O'chirish uchun: <code>0 0</code>",
+        reply_markup=back_kb("admin_pubg_config"), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminStates.set_pubg_variant)
+async def process_pubg_variant(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    try:
+        parts = message.text.strip().split()
+        stars = int(parts[0])
+        uc    = float(parts[1])
+        if stars < 0 or uc < 0:
+            raise ValueError
+    except Exception:
+        await message.answer("❌ Format: <code>stars uc_miqdor</code>\nMasalan: <code>15 5</code>", parse_mode="HTML")
+        return
+    data = await state.get_data()
+    slot = data["edit_slot"]
+    await set_variant_slot("pubg", slot, stars, uc)
+    await admin_log(ADMIN_ID, "set_pubg_variant", f"slot={slot}, stars={stars}, uc={uc}")
+    await state.clear()
+    label = f"{stars}⭐ = {uc} UC" if stars > 0 else "o'chirildi"
+    await message.answer(
+        f"✅ PUBG Slot {slot+1}: <b>{label}</b>",
+        reply_markup=admin_keyboard(), parse_mode="HTML"
+    )
+
+
+# ===================== ADMIN USER SEARCH =====================
+
+@router.callback_query(F.data == "admin_search_user")
+async def admin_search_user_start(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminStates.search_user)
+    await call.message.edit_text(
+        "🔍 <b>Foydalanuvchi qidirish</b>\n\n"
+        "Quyidagilardan birini yuboring:\n"
+        "• <code>123456789</code> — Telegram ID\n"
+        "• <code>@username</code> — Username\n"
+        "• <code>Ism</code> — Ism bo'yicha\n\n"
+        "<i>Bekor qilish: /cancel</i>",
+        reply_markup=back_kb("admin_panel"),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminStates.search_user)
+async def admin_search_user_process(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    query = message.text.strip()
+
+    # ID bo'yicha qidirish
+    user = None
+    if query.lstrip("-").isdigit():
+        user = await users.find_one({"user_id": int(query)})
+    # Username bo'yicha
+    elif query.startswith("@"):
+        uname = query[1:].lower()
+        user = await users.find_one({"username": {"$regex": f"^{uname}$", "$options": "i"}})
     else:
-        context.user_data['nom'] = context.user_data['current_data']['nom']
-    await update.message.reply_text(
-        "Yangi sifatni tanlang yoki kiriting (bo'sh qoldiring saqlash uchun):",
-        reply_markup=get_sifat_keyboard(),
-    )
-    return EDIT_SIFAT
+        # Ism bo'yicha (birinchi mos kelgan)
+        user = await users.find_one({"full_name": {"$regex": query, "$options": "i"}})
 
-
-async def edit_get_sifat(update, context):
-    new_sifat = update.message.text.strip()
-    if new_sifat and new_sifat != KEEP_PREVIOUS_TEXT:
-        context.user_data['sifat'] = new_sifat
-    else:
-        context.user_data['sifat'] = context.user_data['current_data']['sifat']
-    await update.message.reply_text(
-        "Yangi tilni tanlang yoki kiriting (bo'sh qoldiring saqlash uchun):",
-        reply_markup=get_til_keyboard(),
-    )
-    return EDIT_TIL
-
-
-async def edit_get_til(update, context):
-    new_til = update.message.text.strip()
-    if new_til and new_til != KEEP_PREVIOUS_TEXT:
-        for prefix in ["🇺🇿 ", "🇷🇺 ", "🇬🇧 "]:
-            if new_til.startswith(prefix):
-                new_til = new_til[len(prefix):]
-                break
-        context.user_data['til'] = new_til
-    else:
-        context.user_data['til'] = context.user_data['current_data']['til']
-    await update.message.reply_text(
-        "Yangi davomiylikni kiriting (bo'sh qoldiring saqlash uchun):",
-        reply_markup=ReplyKeyboardRemove(),
-    )
-    return EDIT_VAQT
-
-
-async def edit_get_vaqt(update, context):
-    new_vaqt = update.message.text.strip()
-    if new_vaqt:
-        context.user_data['vaqt'] = new_vaqt
-    else:
-        context.user_data['vaqt'] = context.user_data['current_data']['vaqt']
-    d = context.user_data
-    code = d['edit_code']
-    data = {
-        "type": d['current_data']['type'],
-        "file_id": d['current_data']['file_id'],
-        "nom": d['nom'],
-        "sifat": d['sifat'],
-        "til": d['til'],
-        "vaqt": d['vaqt'],
-    }
-    try:
-        save_movie(code, data)
-    except Exception:
-        logger.exception("Kinoni tahrirlashda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return ConversationHandler.END
-    await update.message.reply_text(
-        "✅ Tahrirlandi!",
-        reply_markup=get_admin_menu_keyboard(),
-    )
-    return ConversationHandler.END
-
-
-# ===================== DELETE / FOYDALANUVCHI =====================
-
-async def delete_movie(update, context):
-    user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
-        return
-    if not context.args:
-        await update.message.reply_text("Ishlatish: /delete <kod>")
-        return
-    code = context.args[0]
-    try:
-        exists = movie_exists(code)
-    except Exception:
-        logger.exception("Kinoni o'chirish uchun DB tekshiruvda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return
-    if not exists:
-        await update.message.reply_text(f"❌ {code} kodli kino topilmadi.")
-        return
-    try:
-        delete_movie_db(code)
-    except Exception:
-        logger.exception("Kinoni o'chirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return
-    await update.message.reply_text(f"🗑️ {code} kodli kino o'chirildi.")
-
-
-async def show_user_count(update, context):
-    user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
-        return
-    if not context.args or context.args[0] != "777":
-        await update.message.reply_text("Ishlatish: /foydalanuvchi 777")
-        return
-    try:
-        total_users = get_tracked_user_count()
-    except Exception:
-        logger.exception("Foydalanuvchilar sonini olishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return
-    await update.message.reply_text(f"Foydalanuvchilar soni: {total_users}")
-
-
-# ===================== SERIAL LIST =====================
-
-async def list_series_ranges(update, context):
-    remember_user(update)
-    user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
-        return
-
-    try:
-        ranges = get_all_series_ranges()
-    except Exception:
-        logger.exception("Serial diapazonlari ro'yxatini olishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return
-
-    if not ranges:
-        await update.message.reply_text("Hali birorta ham serial diapazon saqlanmagan.")
-        return
-
-    lines = ["Serial diapazonlari:"]
-    for item in ranges:
-        lines.append(f"{item['start_code_num']}-{item['end_code_num']} | {item['title']}")
-    await update.message.reply_text("\n".join(lines))
-
-
-# ===================== CALLBACKS =====================
-
-async def handle_series_part_callback(update, context):
-    remember_user(update)
-    query = update.callback_query
-    if query is None or query.message is None:
-        return
-
-    await query.answer()
-    code = query.data[len(SERIES_CALLBACK_PREFIX):]
-    user_id = update.effective_user.id if update.effective_user else None
-
-    try:
-        data = get_movie(code)
-    except Exception:
-        logger.exception("Qism bo'yicha kinoni olishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return
-
-    if not data:
-        await query.message.reply_text(f"❌ {code} kodli kino topilmadi.")
-        return
-
-    increment_view_count(code)
-    await send_movie_to_chat(query.message, code, data, user_id=user_id)
-
-
-async def handle_favorite_callback(update, context):
-    remember_user(update)
-    query = update.callback_query
-    if query is None:
-        return
-
-    await query.answer()
-    user_id = update.effective_user.id
-    code = query.data[len("fav:"):]
-
-    try:
-        in_fav = is_favorite(user_id, code)
-        if in_fav:
-            remove_from_favorites(user_id, code)
-            new_text = "🤍 Sevimlilarga qo'shish"
-            notice = "Sevimlilardan olib tashlandi."
-        else:
-            add_to_favorites(user_id, code)
-            new_text = "❤️ Sevimlilardan chiqarish"
-            notice = "❤️ Sevimlilarga qo'shildi!"
-    except Exception:
-        logger.exception("Sevimlilarni yangilashda xato")
-        await query.answer("Xato yuz berdi. Keyinroq urinib ko'ring.", show_alert=True)
-        return
-
-    try:
-        old_markup = query.message.reply_markup
-        if old_markup:
-            new_rows = []
-            for row in old_markup.inline_keyboard:
-                new_row = []
-                for btn in row:
-                    if btn.callback_data == query.data:
-                        new_row.append(InlineKeyboardButton(new_text, callback_data=query.data))
-                    else:
-                        new_row.append(btn)
-                new_rows.append(new_row)
-            await query.message.edit_reply_markup(InlineKeyboardMarkup(new_rows))
-    except Exception:
-        pass
-
-    await query.answer(notice, show_alert=True)
-
-
-# ===================== SEVIMLILAR =====================
-
-
-async def show_favorites(update, context):
-    remember_user(update)
-    user_id = update.message.from_user.id
-
-    try:
-        fav_codes = get_favorites(user_id)
-    except Exception:
-        logger.exception("Sevimlilarni olishda xato")
-        await reply_service_unavailable(update)
-        return
-
-    if not fav_codes:
-        await update.message.reply_text(
-            "Sevimlilar ro'yxatingiz hali bo'sh.\n\n"
-            "Kino ko'rganingizda pastdagi 🤍 tugmani bosib qo'shing!"
+    if not user:
+        await message.answer(
+            f"❌ <b>Topilmadi:</b> <code>{query}</code>\n\n"
+            f"Qayta qidirish uchun tugmani bosing.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔍 Qayta qidirish", callback_data="admin_search_user")],
+                [InlineKeyboardButton(text="🔙 Admin panel",    callback_data="admin_panel")],
+            ]),
+            parse_mode="HTML"
         )
         return
 
-    try:
-        movies_info = run_db(
-            lambda col: list(col.find(
-                {"code": {"$in": fav_codes}},
-                {"_id": 0, "code": 1, "nom": 1}
-            ))
-        )
-    except Exception:
-        logger.exception("Sevimli kinolar ma'lumotlarini olishda xato")
-        await reply_service_unavailable(update)
-        return
-
-    code_to_nom = {m["code"]: m.get("nom", "-") for m in movies_info}
-    lines = [f"❤️ Sevimli kinolaringiz ({len(fav_codes)} ta):\n"]
-    for i, code in enumerate(fav_codes, start=1):
-        nom = code_to_nom.get(code, "Noma'lum")
-        lines.append(f"{i}. {nom}  |  Kod: {code}")
-    lines.append("\nKino olish uchun kodini yuboring.")
-    await update.message.reply_text("\n".join(lines))
+    await _show_user_card(message, user, send=True)
 
 
-# ===================== KO'RILISH SONI =====================
+async def _show_user_card(msg, user: dict, send: bool = True, edit: bool = False):
+    uid       = user["user_id"]
+    name      = user.get("full_name") or "—"
+    uname     = f"@{user['username']}" if user.get("username") else "—"
+    balance   = user.get("balance", 0)
+    refs      = user.get("referral_count", 0)
+    banned    = user.get("is_banned", False)
+    joined    = user.get("joined_at")
+    joined_str = ensure_utc(joined).strftime("%d.%m.%Y %H:%M") if joined else "—"
 
-def increment_view_count(code):
-    try:
-        run_db(lambda col: col.update_one(
-            {"code": code},
-            {"$inc": {"views": 1}},
-        ))
-    except Exception:
-        pass
+    status = "🚫 BAN" if banned else "✅ Faol"
+    ban_btn = ("✅ Bandan chiqarish", f"unban_u_{uid}") if banned else ("🚫 Banlash", f"ban_u_{uid}")
 
-
-async def admin_top_movies(update, context):
-    remember_user(update)
-    user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
-        return
-
-    limit = 20
-    if context.args:
-        try:
-            limit = min(int(context.args[0]), 200)
-        except ValueError:
-            pass
-
-    try:
-        def operation(col):
-            pipeline = [
-                {"$match": {"views": {"$gt": 0}}},
-                {"$sort": {"views": -1}},
-                {"$limit": limit},
-                {"$project": {"_id": 0, "code": 1, "nom": 1, "views": 1}},
-            ]
-            return list(col.aggregate(pipeline))
-
-        top_movies = run_db(operation)
-    except Exception:
-        logger.exception("Top kinolarni olishda xato")
-        await reply_service_unavailable(update)
-        return
-
-    if not top_movies:
-        await update.message.reply_text("Hali birorta ham kino ko'rilmagan.")
-        return
-
-    lines = [f"Eng ko'p ko'rilgan {len(top_movies)} ta kino:\n"]
-    for i, movie in enumerate(top_movies, start=1):
-        nom = movie.get("nom", "-")
-        code = movie.get("code", "-")
-        views = movie.get("views", 0)
-        lines.append(f"{i}. {nom}  |  Kod: {code}  |  {views} marta")
-
-    text = "\n".join(lines)
-    if len(text) <= 4096:
-        await update.message.reply_text(text)
-    else:
-        chunks = []
-        chunk = ""
-        for line in lines:
-            if len(chunk) + len(line) + 1 > 4096:
-                chunks.append(chunk)
-                chunk = line
-            else:
-                chunk += "\n" + line if chunk else line
-        if chunk:
-            chunks.append(chunk)
-        for chunk in chunks:
-            await update.message.reply_text(chunk)
-
-
-# ===================== ASOSIY MESSAGE HANDLER =====================
-
-async def handle_message(update, context):
-    remember_user(update)
-    user_id = update.message.from_user.id
-    text = update.message.text.strip()
-
-    if user_id != ADMIN_ID:
-        started_at = get_user_started_at(user_id)
-        if started_at is None:
-            await update.message.reply_text(
-                "⚠️ Botdan foydalanish uchun avval quyidagi botga o'ting va /start bosing:\n\n"
-                "⬇️ Tugmani bosing:",
-                reply_markup=get_verification_keyboard(),
-            )
-            await update.message.reply_text(
-                "⏳ Start bosgandan so'ng 10 soniya kuting va qayta yuboring."
-            )
-            return
-
-        elapsed = int(time.time()) - started_at
-        if elapsed < VERIFICATION_WAIT_SECONDS:
-            remaining = VERIFICATION_WAIT_SECONDS - elapsed
-            await update.message.reply_text(
-                f"⏳ Iltimos, yana {remaining} soniya kuting va qayta yuboring."
-            )
-            return
-
-    if not text.isdigit():
-        await update.message.reply_text("Kino kodini yozing.")
-        return
-
-    code = text
-    try:
-        folder_data = get_folder_by_code(code)
-    except Exception:
-        logger.exception("Kino jildini qidirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return
-
-    if folder_data is not None:
-        try:
-            folder_movies = get_movies_for_folder(folder_data["name"])
-        except Exception:
-            logger.exception("Jilddagi kinolarni olishda xato yuz berdi")
-            await reply_service_unavailable(update)
-            return
-        if folder_movies:
-            await send_folder_parts_prompt(update.message, folder_data, folder_movies)
-            return
-
-    try:
-        series_data = get_series_range_by_code(code)
-    except Exception:
-        logger.exception("Kinoni qidirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return
-
-    if series_data is not None:
-        try:
-            movies = get_movies_in_range(series_data["start_code_num"], series_data["end_code_num"])
-        except Exception:
-            logger.exception("Qismlar guruhidagi kinolarni olishda xato yuz berdi")
-            await reply_service_unavailable(update)
-            return
-        if movies:
-            await send_series_parts_prompt(update.message, series_data, movies)
-            return
-
-    try:
-        data = get_movie(code)
-    except Exception:
-        logger.exception("Kinoni qidirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return
-
-    if not data:
-        await update.message.reply_text(f"❌ {code} kodli kino topilmadi.")
-        return
-
-    increment_view_count(code)
-    await send_movie_to_chat(update.message, code, data, user_id=user_id)
-
-
-# ===================== BUILD APPLICATION =====================
-
-def build_application():
-    ensure_telegram_imports()
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN topilmadi. Environment variable sifatida sozlang.")
-
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_error_handler(log_error)
-
-    # Kino qo'shish conversation
-    conv = ConversationHandler(
-        entry_points=[
-            MessageHandler(filters.VIDEO & filters.User(ADMIN_ID), handle_video),
-            MessageHandler(filters.Document.ALL & filters.User(ADMIN_ID), handle_document),
+    text = (
+        f"👤 <b>Foydalanuvchi kartasi</b>\n\n"
+        f"🪪 ID: <code>{uid}</code>\n"
+        f"📛 Ism: <b>{name}</b>\n"
+        f"🔗 Username: {uname}\n"
+        f"💰 Balans: <b>{balance}⭐</b>\n"
+        f"👥 Referrallar: <b>{refs} ta</b>\n"
+        f"📅 Qo'shilgan: {joined_str}\n"
+        f"🔒 Holat: {status}"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="➕ Balans",  callback_data=f"su_add_{uid}"),
+            InlineKeyboardButton(text="➖ Balans",  callback_data=f"su_ded_{uid}"),
         ],
-        states={
-            KOD_VAQT: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), get_kod_vaqt)],
-            NOM:       [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), get_nom)],
-            SIFAT:     [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), get_sifat)],
-            TIL:       [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), get_til)],
-            VAQT:      [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), get_vaqt)],
-            CONFIRM:   [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), confirm_save)],
-            FOLDER_CHOICE: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), handle_folder_choice)],
-            FOLDER_CREATE: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), handle_folder_create)],
-            FOLDER_PICK:   [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), handle_folder_pick)],
-        },
-        fallbacks=[CommandHandler("cancel", cancel)],
-        per_message=False,
-        allow_reentry=True,
+        [InlineKeyboardButton(text=ban_btn[0],         callback_data=ban_btn[1])],
+        [InlineKeyboardButton(text="✉️ Xabar yuborish", callback_data=f"su_msg_{uid}")],
+        [InlineKeyboardButton(text="🔍 Qayta qidirish", callback_data="admin_search_user")],
+        [InlineKeyboardButton(text="🔙 Admin panel",    callback_data="admin_panel")],
+    ])
+    if send:
+        await msg.answer(text, reply_markup=kb, parse_mode="HTML")
+    elif edit:
+        await msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("ban_u_"))
+async def search_ban_user(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    try:
+        uid = int(call.data[len("ban_u_"):])
+    except ValueError:
+        await call.answer("Xato!", show_alert=True)
+        return
+    await ban_user(uid, "Admin tomonidan ban qilindi")
+    await admin_log(ADMIN_ID, "ban", f"uid={uid}")
+    user = await users.find_one({"user_id": uid})
+    if user:
+        await _show_user_card(call.message, user, send=False, edit=True)
+    await call.answer("🚫 Banlandi!")
+    try:
+        await bot.send_message(uid, "🚫 Siz admin tomonidan botdan bloklangansiz.")
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("unban_u_"))
+async def search_unban_user(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    try:
+        uid = int(call.data[len("unban_u_"):])
+    except ValueError:
+        await call.answer("Xato!", show_alert=True)
+        return
+    await unban_user(uid)
+    await admin_log(ADMIN_ID, "unban", f"uid={uid}")
+    user = await users.find_one({"user_id": uid})
+    if user:
+        await _show_user_card(call.message, user, send=False, edit=True)
+    await call.answer("✅ Ban olib tashlandi!")
+
+
+@router.callback_query(F.data.startswith("su_add_"))
+async def search_user_add_bal(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    uid = int(call.data[len("su_add_"):])
+    await state.set_state(AdminStates.add_balance_input)
+    await state.update_data(target_uid=uid)
+    await call.message.edit_text(
+        f"💰 <b>Balans qo'shish</b>\n"
+        f"🆔 User: <code>{uid}</code>\n\n"
+        f"Miqdorni kiriting (masalan: <code>10</code>):\n\n"
+        f"<i>Bekor qilish: /cancel</i>",
+        reply_markup=back_kb("admin_panel"),
+        parse_mode="HTML"
     )
+    await call.answer()
 
-    # Tahrirlash conversation
-    edit_conv = ConversationHandler(
-        entry_points=[CommandHandler("edit", edit_start)],
-        states={
-            EDIT_KOD:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), edit_get_kod)],
-            EDIT_NOM:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), edit_get_nom)],
-            EDIT_SIFAT:[MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), edit_get_sifat)],
-            EDIT_TIL:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), edit_get_til)],
-            EDIT_VAQT: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), edit_get_vaqt)],
-        },
-        fallbacks=[CommandHandler("cancel", cancel)],
-        allow_reentry=True,
+
+@router.callback_query(F.data.startswith("su_ded_"))
+async def search_user_ded_bal(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    uid = int(call.data[len("su_ded_"):])
+    await state.set_state(AdminStates.deduct_balance_input)
+    await state.update_data(target_uid=uid)
+    await call.message.edit_text(
+        f"💸 <b>Balans ayirish</b>\n"
+        f"🆔 User: <code>{uid}</code>\n\n"
+        f"Miqdorni kiriting (masalan: <code>10</code>):\n\n"
+        f"<i>Bekor qilish: /cancel</i>",
+        reply_markup=back_kb("admin_panel"),
+        parse_mode="HTML"
     )
+    await call.answer()
 
-    # Jild conversation
-    jild_conv = ConversationHandler(
-        entry_points=[CommandHandler("jild", jild_start)],
-        states={
-            JILD_CODES: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), jild_get_codes)],
-            JILD_NAME:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), jild_get_name)],
-        },
-        fallbacks=[CommandHandler("cancel", cancel)],
-        allow_reentry=True,
+
+@router.callback_query(F.data.startswith("su_msg_"))
+async def search_user_msg_start(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    uid = int(call.data[len("su_msg_"):])
+    await state.set_state(AdminStates.send_user_msg)
+    await state.update_data(target_uid=uid)
+    await call.message.edit_text(
+        f"✉️ <b>Xabar yuborish</b>\n"
+        f"🆔 User: <code>{uid}</code>\n\n"
+        f"Xabar matnini yuboring:\n\n"
+        f"<i>Bekor qilish: /cancel</i>",
+        reply_markup=back_kb("admin_panel"),
+        parse_mode="HTML"
     )
+    await call.answer()
 
-    # Broadcast conversation — BC_GET_MEDIA state qo'shildi
-    broadcast_conv = ConversationHandler(
-        entry_points=[CommandHandler("adminlik", admin_broadcast_start)],
-        states={
-            BC_GET_TEXT: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), bc_get_text),
-            ],
-            BC_GET_MEDIA: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), bc_get_media),
-                MessageHandler(filters.PHOTO & filters.User(ADMIN_ID), bc_get_media),
-                MessageHandler(filters.ANIMATION & filters.User(ADMIN_ID), bc_get_media),
-                MessageHandler(filters.VIDEO & filters.User(ADMIN_ID), bc_get_media),
-            ],
-            BC_ASK_BUTTON: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), bc_ask_button),
-            ],
-            BC_GET_URL: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), bc_get_url),
-            ],
-            BC_GET_BTN_NAME: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), bc_get_btn_name),
-            ],
-            BC_CONFIRM: [
-                CallbackQueryHandler(bc_confirm_callback, pattern="^bc_"),
-            ],
-        },
-        fallbacks=[CommandHandler("cancel", cancel)],
-        allow_reentry=True,
+
+@router.message(AdminStates.send_user_msg)
+async def search_user_msg_send(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    data = await state.get_data()
+    uid  = data.get("target_uid")
+    await state.clear()
+    if not uid:
+        await message.answer("❌ Xato: user topilmadi.")
+        return
+    try:
+        await bot.send_message(
+            uid,
+            f"📩 <b>Admin xabari:</b>\n\n{message.text}",
+            parse_mode="HTML"
+        )
+        await message.answer(
+            f"✅ Xabar yuborildi → <code>{uid}</code>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔍 Qayta qidirish", callback_data="admin_search_user")],
+                [InlineKeyboardButton(text="🔙 Admin panel",    callback_data="admin_panel")],
+            ]),
+            parse_mode="HTML"
+        )
+    except (TelegramForbiddenError, TelegramNotFound):
+        await message.answer(
+            f"❌ Yuborib bo'lmadi — foydalanuvchi botni bloklagan yoki topilmadi.",
+            reply_markup=back_kb("admin_panel"),
+            parse_mode="HTML"
+        )
+    await admin_log(ADMIN_ID, "send_message", f"uid={uid}")
+
+
+@router.callback_query(F.data.startswith("su_view_"))
+async def search_user_view(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    try:
+        uid = int(call.data[len("su_view_"):])
+    except ValueError:
+        await call.answer("Xato!", show_alert=True)
+        return
+    user = await users.find_one({"user_id": uid})
+    if not user:
+        await call.answer("Foydalanuvchi topilmadi!", show_alert=True)
+        return
+    await _show_user_card(call.message, user, send=False, edit=True)
+    await call.answer()
+
+
+@router.callback_query(F.data == "admin_banned")
+async def admin_banned_list(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    banned_users = await users.find({"is_banned": True}).limit(50).to_list(50)
+    if not banned_users:
+        await call.answer("Banlangan foydalanuvchi yo'q!", show_alert=True)
+        return
+    buttons = []
+    for u in banned_users:
+        uname  = f"@{u['username']}" if u.get("username") else u.get("full_name", "Noma'lum")
+        reason = u.get("ban_reason", "—")
+        buttons.append([InlineKeyboardButton(
+            text=f"🔓 {uname} ({u['user_id']}) | {reason}",
+            callback_data=f"unban_{u['user_id']}"
+        )])
+    buttons.append([InlineKeyboardButton(text="🔙 Ortga", callback_data="admin_panel")])
+    await call.message.edit_text(
+        f"🚫 <b>Banlangan foydalanuvchilar: {len(banned_users)} ta</b>\n\n"
+        f"Unban qilish uchun tugmani bosing:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="HTML"
     )
-
-    # Commandlar
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("delete", delete_movie))
-    app.add_handler(CommandHandler("foydalanuvchi", show_user_count))
-    app.add_handler(CommandHandler("seriallist", list_series_ranges))
-    app.add_handler(CommandHandler("sevimli", show_favorites))
-    app.add_handler(CommandHandler("top", admin_top_movies))
-    app.add_handler(CommandHandler("help", admin_help))
-    app.add_handler(CommandHandler("stat", admin_stat))
-    app.add_handler(CommandHandler("ochirish", admin_delete_menu))
-
-    # Conversation handlerlar
-    app.add_handler(conv)
-    app.add_handler(edit_conv)
-    app.add_handler(jild_conv)
-    app.add_handler(broadcast_conv)
-
-    # Callback handlerlar
-    app.add_handler(CallbackQueryHandler(handle_series_part_callback, pattern=f"^{SERIES_CALLBACK_PREFIX}"))
-    app.add_handler(CallbackQueryHandler(handle_favorite_callback, pattern="^fav:"))
-    app.add_handler(CallbackQueryHandler(admin_broadcast_stop_callback, pattern="^stop_broadcast$"))
-    app.add_handler(CallbackQueryHandler(admin_delete_bc_callback, pattern="^del_bc:"))
-
-    # Oxirgi handlerlar
-    app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    return app
+    await call.answer()
 
 
-def run_bot_forever():
+@router.callback_query(F.data.startswith("unban_"))
+async def admin_unban_user(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    try:
+        uid = int(call.data.split("_")[1])
+    except Exception:
+        await call.answer("❌ Noto'g'ri format!", show_alert=True)
+        return
+    await unban_user(uid)
+    await admin_log(ADMIN_ID, "unban", f"uid={uid}")
+    try:
+        await bot.send_message(uid, "✅ Siz botdan ban olib tashlandi! /start bosing.")
+    except Exception:
+        pass
+    await call.answer(f"✅ {uid} unban qilindi!", show_alert=True)
+    await admin_banned_list(call)
+
+
+@router.callback_query(F.data == "admin_add_balance")
+async def admin_add_balance(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminStates.add_balance_input)
+    await call.message.edit_text(
+        "💰 <b>Balans qo'shish</b>\n\n"
+        "Format: <code>USER_ID MIQDOR</code>\n"
+        "Masalan: <code>123456789 10.5</code>",
+        reply_markup=back_kb("admin_panel"), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminStates.add_balance_input)
+async def process_add_balance(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    data = await state.get_data()
+    target_uid = data.get("target_uid")
+    try:
+        if target_uid:
+            amt = float(message.text.strip())
+            uid = target_uid
+        else:
+            parts = message.text.strip().split()
+            uid   = int(parts[0])
+            amt   = float(parts[1])
+        if amt <= 0:
+            raise ValueError
+        if not await get_user(uid):
+            await message.answer("❌ Foydalanuvchi topilmadi!")
+            return
+        await add_balance(uid, amt, "Admin tomonidan qo'shildi")
+        await admin_log(ADMIN_ID, "add_balance", f"uid={uid}, amt={amt}")
+        await state.clear()
+        new_bal = await get_balance(uid)
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="👤 Kartani ko'rish", callback_data=f"su_view_{uid}")],
+            [InlineKeyboardButton(text="🔙 Admin panel",     callback_data="admin_panel")],
+        ]) if target_uid else admin_keyboard()
+        await message.answer(
+            f"✅ <code>{uid}</code> ga <b>+{amt}⭐</b> qo'shildi!\n"
+            f"Yangi balans: <b>{new_bal}⭐</b>",
+            reply_markup=kb, parse_mode="HTML"
+        )
+        try:
+            await bot.send_message(uid, f"💰 Hisobingizga <b>+{amt}⭐</b> qo'shildi!", parse_mode="HTML")
+        except Exception:
+            pass
+    except Exception:
+        hint = "Miqdorni kiriting (masalan: <code>10.5</code>)" if target_uid else \
+               "Format: <code>USER_ID MIQDOR</code>\nMasalan: <code>123456789 10.5</code>"
+        await message.answer(f"❌ {hint}", parse_mode="HTML")
+
+
+@router.callback_query(F.data == "admin_deduct_balance")
+async def admin_deduct_balance_cb(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminStates.deduct_balance_input)
+    await call.message.edit_text(
+        "💸 <b>Balans ayirish</b>\n\n"
+        "Format: <code>USER_ID MIQDOR</code>\n"
+        "Masalan: <code>123456789 5.0</code>",
+        reply_markup=back_kb("admin_panel"), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminStates.deduct_balance_input)
+async def process_deduct_balance(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    data = await state.get_data()
+    target_uid = data.get("target_uid")
+    try:
+        if target_uid:
+            amt = float(message.text.strip())
+            uid = target_uid
+        else:
+            parts = message.text.strip().split()
+            uid   = int(parts[0])
+            amt   = float(parts[1])
+        if amt <= 0:
+            raise ValueError
+        if not await get_user(uid):
+            await message.answer("❌ Foydalanuvchi topilmadi!")
+            return
+        ok = await deduct_balance(uid, amt, "Admin tomonidan ayirildi")
+        await admin_log(ADMIN_ID, "deduct_balance", f"uid={uid}, amt={amt}, ok={ok}")
+        await state.clear()
+        if not ok:
+            await message.answer("❌ Balans yetarli emas!", reply_markup=admin_keyboard())
+            return
+        new_bal = await get_balance(uid)
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="👤 Kartani ko'rish", callback_data=f"su_view_{uid}")],
+            [InlineKeyboardButton(text="🔙 Admin panel",     callback_data="admin_panel")],
+        ]) if target_uid else admin_keyboard()
+        await message.answer(
+            f"✅ <code>{uid}</code> dan <b>-{amt}⭐</b> ayirildi!\n"
+            f"Yangi balans: <b>{new_bal}⭐</b>",
+            reply_markup=kb, parse_mode="HTML"
+        )
+    except Exception:
+        await message.answer(
+            "❌ Format: <code>USER_ID MIQDOR</code>\nMasalan: <code>123456789 5.0</code>",
+            parse_mode="HTML"
+        )
+
+
+@router.callback_query(F.data == "admin_stats")
+async def admin_stats(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    total_users, total_balance, total_credits, total_gifts, pending_gifts = await get_stats()
+    ref_stars = await get_setting("referral_stars")
+    sub_stars = await get_setting("subscribe_stars")
+    min_refs  = await get_min_referrals()
+    await call.message.edit_text(
+        f"📊 <b>Statistika</b>\n\n"
+        f"👥 Foydalanuvchilar: <b>{total_users}</b>\n"
+        f"💰 Jami balanslar: <b>{total_balance}⭐</b>\n"
+        f"📈 Jami kreditlar: <b>{total_credits}</b>\n"
+        f"🎁 Bajarilgan buyurtmalar: <b>{total_gifts}</b>\n"
+        f"⏳ Kutayotgan buyurtmalar: <b>{pending_gifts}</b>\n\n"
+        f"⚙️ Referral: <b>{ref_stars}⭐</b> | Obuna: <b>{sub_stars}⭐</b>\n"
+        f"👥 Gift uchun min referral: <b>{min_refs} ta</b>",
+        reply_markup=back_kb("admin_panel"), parse_mode="HTML"
+    )
+    await call.answer()
+
+
+async def show_users_page(message, top_list: list, page: int, edit: bool = True):
+    per_page = 25
+    total    = len(top_list)
+    start    = page * per_page
+    end      = min(start + per_page, total)
+    chunk    = top_list[start:end]
+
+    text = f"👥 <b>Top {total} foydalanuvchi ({start+1}–{end}):</b>\n\n"
+    for i, u in enumerate(chunk, start + 1):
+        uname = f"@{u['username']}" if u.get("username") else u.get("full_name", "Noma'lum")
+        bal   = round(u.get("balance", 0), 2)
+        refs  = u.get("referral_count", 0)
+        text += f"{i}. {uname} — <b>{bal}⭐</b> | 👥{refs}\n"
+
+    nav_row = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"ausers_{page-1}"))
+    if end < total:
+        nav_row.append(InlineKeyboardButton(text="Keyingi ➡️", callback_data=f"ausers_{page+1}"))
+
+    rows = []
+    if nav_row:
+        rows.append(nav_row)
+    rows.append([InlineKeyboardButton(text="🔙 Ortga", callback_data="admin_panel")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+
+    if edit:
+        await message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    else:
+        await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(F.data == "admin_users")
+async def admin_users_handler(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    global _users_cache
+    _users_cache = await users.find().sort("balance", -1).limit(250).to_list(250)
+    await show_users_page(call.message, _users_cache, page=0, edit=True)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("ausers_"))
+async def admin_users_page(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        return
+    global _users_cache
+    try:
+        page = int(call.data.split("_")[1])
+    except (IndexError, ValueError):
+        page = 0
+    if not _users_cache:
+        _users_cache = await users.find().sort("balance", -1).limit(250).to_list(250)
+    await show_users_page(call.message, _users_cache, page=page, edit=True)
+    await call.answer()
+
+
+@router.callback_query(F.data == "admin_broadcast")
+async def admin_broadcast(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminStates.broadcast)
+    await call.message.edit_text(
+        "📣 <b>Broadcast</b>\n\n"
+        "Xabar yuboring:\n"
+        "• Faqat matn\n"
+        "• Rasm + matn (caption)\n"
+        "• Video + matn (caption)\n\n"
+        "<i>Bekor qilish: /start</i>",
+        reply_markup=back_kb("admin_panel"),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminStates.broadcast)
+async def process_broadcast(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+
+    user_ids   = await get_all_user_ids()
+    total      = len(user_ids)
+    sent = failed = blocked = 0
+    status_msg = await message.answer(f"📣 Yuborilmoqda... 0/{total}")
+
+    semaphore = asyncio.Semaphore(10)
+
+    async def _send(uid: int) -> str:
+        async with semaphore:
+            for attempt in range(5):
+                try:
+                    if message.photo:
+                        await bot.send_photo(
+                            uid, photo=message.photo[-1].file_id,
+                            caption=f"📣 {message.caption or ''}", parse_mode="HTML"
+                        )
+                    elif message.video:
+                        await bot.send_video(
+                            uid, video=message.video.file_id,
+                            caption=f"📣 {message.caption or ''}", parse_mode="HTML"
+                        )
+                    elif message.animation:
+                        await bot.send_animation(
+                            uid, animation=message.animation.file_id,
+                            caption=f"📣 {message.caption or ''}", parse_mode="HTML"
+                        )
+                    elif message.text:
+                        await bot.send_message(uid, f"📣 {message.text}", parse_mode="HTML")
+                    await asyncio.sleep(0.05)  # ~20 msg/sec limit
+                    return "sent"
+                except TelegramRetryAfter as e:
+                    await asyncio.sleep(e.retry_after + 1)
+                except (TelegramForbiddenError, TelegramNotFound):
+                    return "blocked"
+                except Exception as e:
+                    err = str(e).lower()
+                    if "blocked" in err or "deactivated" in err or "not found" in err:
+                        return "blocked"
+                    await asyncio.sleep(2 ** attempt)
+            return "failed"
+
+    tasks     = [_send(uid) for uid in user_ids]
+    done_cnt  = 0
+
+    for coro in asyncio.as_completed(tasks):
+        result = await coro
+        done_cnt += 1
+        if result == "sent":
+            sent += 1
+        elif result == "blocked":
+            blocked += 1
+        else:
+            failed += 1
+        if done_cnt % 50 == 0 or done_cnt == total:
+            try:
+                await status_msg.edit_text(
+                    f"📣 Yuborilmoqda... {done_cnt}/{total}\n"
+                    f"✅ {sent} | 🚫 {blocked} | ❌ {failed}"
+                )
+            except Exception:
+                pass
+
+    await admin_log(ADMIN_ID, "broadcast", f"sent={sent}, blocked={blocked}, failed={failed}")
+    await status_msg.edit_text(
+        f"✅ <b>Broadcast tugadi!</b>\n\n"
+        f"📊 Jami: <b>{total}</b>\n"
+        f"✅ Yuborildi: <b>{sent}</b>\n"
+        f"🚫 Bloklagan: <b>{blocked}</b>\n"
+        f"❌ Xato: <b>{failed}</b>",
+        parse_mode="HTML"
+    )
+    await message.answer("🏠 Admin panel:", reply_markup=admin_keyboard())
+
+
+# ===================== KANAL SOGLIGI TEKSHIRUVI =====================
+
+async def check_channel_health():
+    """Har 6 soatda kanallarni tekshiradi, muammo bo'lsa adminga xabar beradi."""
+    await asyncio.sleep(30)
+    bot_info = await bot.get_me()
     while True:
         try:
-            asyncio.set_event_loop(asyncio.new_event_loop())
-            set_health_state(bot="starting", last_error="")
-            app = build_application()
-            logger.info("Bot ishga tushdi...")
-            set_health_state(bot="running", last_error="")
-            app.run_polling(bootstrap_retries=-1)
-            logger.warning("Polling to'xtadi. 5 soniyadan keyin qayta ishga tushadi.")
-            set_health_state(bot="stopped")
-        except Exception as exc:
-            logger.exception("Bot ishida xato yuz berdi. 5 soniyadan keyin qayta urinish bo'ladi.")
-            set_health_state(bot="error", last_error=str(exc))
-        time.sleep(5)
+            chs = await get_channels()
+            for ch in chs:
+                cid_str      = ch["channel_id"]
+                channel_name = ch["channel_name"]
+                channel_link = ch.get("channel_link", "")
+                last_alert   = ch.get("health_alert_at")
+
+                # Bir xil xabarni 30 daqiqada bir marta yubor
+                if last_alert:
+                    diff = (datetime.now(timezone.utc) - ensure_utc(last_alert)).total_seconds()
+                    if diff < 1800:
+                        continue
+
+                problem = None
+                try:
+                    cid = int(cid_str)
+                    member = await bot.get_chat_member(cid, bot_info.id)
+                    if member.status not in ("administrator", "creator"):
+                        problem = (
+                            f"⚠️ <b>Bot admin emas!</b>\n\n"
+                            f"📢 Kanal: <b>{channel_name}</b>\n"
+                            f"Bot ushbu kanalda faqat oddiy a'zo. "
+                            f"Iltimos botni <b>admin</b> qiling!"
+                        )
+                except TelegramForbiddenError:
+                    problem = (
+                        f"🚫 <b>Bot kanaldan chiqarildi!</b>\n\n"
+                        f"📢 Kanal: <b>{channel_name}</b>\n"
+                        f"Bot bu kanalga kira olmaydi. "
+                        f"Botni qayta qo'shing yoki kanalni o'chiring."
+                    )
+                except TelegramNotFound:
+                    problem = (
+                        f"❌ <b>Kanal topilmadi!</b>\n\n"
+                        f"📢 Kanal: <b>{channel_name}</b>\n"
+                        f"Kanal o'chirilgan yoki ID noto'g'ri. "
+                        f"Kanalni ro'yxatdan olib tashlang."
+                    )
+                except Exception as e:
+                    logger.warning(f"Kanal health check xato ({cid_str}): {e}")
+
+                # Maxfiy invite link eskirganligini tekshirish (t.me/+HASH)
+                if not problem and channel_link and "/+" in channel_link:
+                    try:
+                        hash_part = channel_link.split("/+")[-1].strip("/")
+                        await bot.get_chat(f"+{hash_part}")
+                    except TelegramBadRequest as e:
+                        err = str(e).lower()
+                        if "expired" in err or "invalid" in err or "revoked" in err:
+                            problem = (
+                                f"🔗 <b>Kanal havolasi eskirgan!</b>\n\n"
+                                f"📢 Kanal: <b>{channel_name}</b>\n"
+                                f"<code>{channel_link}</code>\n\n"
+                                f"Yangi invite link yarating va botga yangilang."
+                            )
+                    except Exception:
+                        pass
+
+                if problem:
+                    await channels.update_one(
+                        {"channel_id": cid_str},
+                        {"$set": {"health_alert_at": datetime.now(timezone.utc)}}
+                    )
+                    try:
+                        await bot.send_message(
+                            ADMIN_ID,
+                            problem,
+                            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                                [InlineKeyboardButton(
+                                    text="🔗 Kanal havolasi",
+                                    url=channel_link
+                                )] if channel_link else [],
+                                [InlineKeyboardButton(
+                                    text="➖ Kanalni o'chirish",
+                                    callback_data=f"rm_ch_{cid_str}"
+                                )],
+                                [InlineKeyboardButton(
+                                    text="🔧 Admin panel",
+                                    callback_data="admin_panel"
+                                )],
+                            ]),
+                            parse_mode="HTML"
+                        )
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.error(f"check_channel_health xato: {e}")
+
+        await asyncio.sleep(1800)  # 30 daqiqa
 
 
-def main():
-    if os.environ.get("PORT"):
-        keep_alive()
-        set_health_state(service="running", bot="starting", db="unknown", last_error="")
-    else:
-        logger.info("PORT topilmadi. Bot worker rejimida ishga tushmoqda.")
-        set_health_state(service="worker", bot="starting", db="unknown", last_error="")
+# ===================== AUTO CHECK =====================
 
-    run_bot_forever()
+async def auto_check_subscriptions():
+    await asyncio.sleep(10)
+    while True:
+        logger.info("🔄 Avtomatik obuna tekshiruvi...")
+        try:
+            chs = await get_channels()
+            if chs:
+                sub_stars    = float(await get_setting("subscribe_stars") or 0.10)
+                all_user_ids = await get_all_user_ids()
+                for user_id in all_user_ids:
+                    for ch in chs:
+                        channel_id_str = ch["channel_id"]
+                        channel_name   = ch["channel_name"]
+                        ok             = await is_member(channel_id_str, user_id)
+                        bonus_doc      = await channel_bonus.find_one({
+                            "user_id": user_id, "channel_id": channel_id_str
+                        })
+                        if not ok and bonus_doc:
+                            given           = float(bonus_doc.get("stars_given", sub_stars))
+                            await channel_bonus.delete_one({"user_id": user_id, "channel_id": channel_id_str})
+                            current_balance = await get_balance(user_id)
+                            deduct_amount   = min(given, current_balance)
+                            if deduct_amount > 0:
+                                await deduct_balance(user_id, deduct_amount, f"Kanal tark etildi: {channel_name}")
+                                try:
+                                    await bot.send_message(
+                                        user_id,
+                                        f"❌ <b>{channel_name}</b> kanalini tark etgansiz!\n"
+                                        f"💸 -{deduct_amount}⭐ ayirildi.",
+                                        parse_mode="HTML"
+                                    )
+                                except Exception:
+                                    pass
+                        await asyncio.sleep(0.05)
+        except Exception as e:
+            logger.error(f"auto_check xato: {e}")
+        logger.info("✅ Tekshiruv tugadi.")
+        await asyncio.sleep(2 * 3600)
+
+
+# ===================== MAIN =====================
+
+async def main():
+    await init_db()
+    dp.message.middleware(BanMiddleware())
+    dp.callback_query.middleware(BanMiddleware())
+    dp.include_router(router)
+
+    async def health(request):
+        return web.Response(text="OK")
+
+    app    = web.Application()
+    app.router.add_get("/", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 8080))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info(f"✅ Web server port {port} da ishga tushdi!")
+
+    asyncio.create_task(auto_check_subscriptions())
+    asyncio.create_task(check_channel_health())
+
+    logger.info("✅ Bot ishga tushdi!")
+    await dp.start_polling(bot, skip_updates=True)
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
