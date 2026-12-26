@@ -7,7 +7,10 @@ import importlib
 import logging
 import os
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import TYPE_CHECKING
 
 try:
@@ -135,34 +138,75 @@ def reset_db_connection():
     set_health_state(db="disconnected")
 
 
+_db_lock = threading.Lock()
+
+
 def get_movies_col():
     global client, db, movies_col, series_col, folders_col, users_col, channels_col
     if movies_col is not None:
         return movies_col
-    ensure_pymongo_imports()
-    if not MONGO_URL:
-        set_health_state(db="error", last_error="MONGO_URL topilmadi")
-        raise RuntimeError("MONGO_URL topilmadi. Environment variable sifatida sozlang.")
+    # Bir nechta oqim bir vaqtda ulanmasin (baza so'rovlari alohida oqimlarda bajariladi)
+    with _db_lock:
+        if movies_col is not None:
+            return movies_col
+        ensure_pymongo_imports()
+        if not MONGO_URL:
+            set_health_state(db="error", last_error="MONGO_URL topilmadi")
+            raise RuntimeError("MONGO_URL topilmadi. Environment variable sifatida sozlang.")
+        try:
+            client = MongoClient(
+                MONGO_URL,
+                serverSelectionTimeoutMS=5000,
+                connectTimeoutMS=5000,
+                socketTimeoutMS=5000,
+                maxPoolSize=50,
+            )
+            client.admin.command("ping")
+            db = client["moviebot"]
+            series_col = db["series_groups"]
+            folders_col = db["movie_folders"]
+            users_col = db["users"]
+            channels_col = db["required_channels"]
+            movies_col = db["movies"]  # oxirida: boshqa oqimlar tayyor kolleksiyalarni ko'rsin
+            set_health_state(db="connected", last_error="")
+            return movies_col
+        except Exception as exc:
+            reset_db_connection()
+            set_health_state(db="error", last_error=f"MongoDB: {exc}")
+            raise
+
+
+# Baza uchun alohida oqimlar hovuzi: standart hovuz kichik serverda atigi ~5 ta oqim bo'ladi
+_DB_EXECUTOR = ThreadPoolExecutor(max_workers=32, thread_name_prefix="db")
+
+
+async def db_call(fn, *args, **kwargs):
+    """Sinxron MongoDB chaqiruvini alohida oqimda bajaradi — bot boshqa foydalanuvchilarni kutib qolmaydi."""
+    return await asyncio.get_running_loop().run_in_executor(_DB_EXECUTOR, partial(fn, *args, **kwargs))
+
+
+def run_in_background(fn, *args):
+    """Javobni kutmasdan fonda bajarish (statistika, ko'rishlar soni). fn o'z xatolarini o'zi ushlashi kerak."""
     try:
-        client = MongoClient(
-            MONGO_URL,
-            serverSelectionTimeoutMS=5000,
-            connectTimeoutMS=5000,
-            socketTimeoutMS=5000,
-        )
-        client.admin.command("ping")
-        db = client["moviebot"]
-        movies_col = db["movies"]
-        series_col = db["series_groups"]
-        folders_col = db["movie_folders"]
-        users_col = db["users"]
-        channels_col = db["required_channels"]
-        set_health_state(db="connected", last_error="")
-        return movies_col
-    except Exception as exc:
-        reset_db_connection()
-        set_health_state(db="error", last_error=f"MongoDB: {exc}")
-        raise
+        asyncio.get_running_loop().run_in_executor(_DB_EXECUTOR, partial(fn, *args))
+    except RuntimeError:
+        fn(*args)
+
+
+def ensure_indexes():
+    """Tez qidiruv uchun indekslar (bir marta, fonda). Bor bo'lsa hech narsa qilmaydi."""
+    try:
+        get_movies_col()
+        movies_col.create_index("code")
+        movies_col.create_index("file_id")
+        movies_col.create_index([("views", -1)])
+        users_col.create_index("user_id")
+        folders_col.create_index("codes")
+        folders_col.create_index("name")
+        series_col.create_index([("start_code_num", 1), ("end_code_num", 1)])
+        logger.info("MongoDB indekslari tayyor")
+    except Exception:
+        logger.exception("MongoDB indekslarini yaratishda xato (bot baribir ishlaydi)")
 
 
 def run_db(operation):
@@ -640,13 +684,14 @@ def get_verification_keyboard():
 
 # ===================== MOVIE HELPERS =====================
 
-def get_movie_reply_markup(code, user_id=None):
+def get_movie_reply_markup(code, user_id=None, in_fav=None):
     rows = []
     if user_id is not None and user_id not in ADMIN_IDS:
-        try:
-            in_fav = is_favorite(user_id, code)
-        except Exception:
-            in_fav = False
+        if in_fav is None:
+            try:
+                in_fav = is_favorite(user_id, code)
+            except Exception:
+                in_fav = False
         fav_text = "❤️ Sevimlilardan chiqarish" if in_fav else "🤍 Sevimlilarga qo'shish"
         rows.append([InlineKeyboardButton(fav_text, callback_data=f"fav:{code}")])
     if INSTAGRAM_CHANNEL_URL:
@@ -731,9 +776,17 @@ def get_folder_parts_keyboard(movies):
     return InlineKeyboardMarkup(rows)
 
 
-async def send_movie_to_chat(target_message, code, data, user_id=None):
+async def _fav_lookup(user_id, code):
+    if user_id is None or user_id in ADMIN_IDS:
+        return None
+    return await db_call(is_favorite, user_id, code)
+
+
+async def send_movie_to_chat(target_message, code, data, user_id=None, in_fav=None):
     caption = build_movie_caption(code, data)
-    reply_markup = get_movie_reply_markup(code, user_id=user_id)
+    if in_fav is None:
+        in_fav = await _fav_lookup(user_id, code)
+    reply_markup = get_movie_reply_markup(code, user_id=user_id, in_fav=in_fav)
     file_id = data["file_id"]
     if data["type"] == "video":
         await target_message.reply_video(
@@ -792,14 +845,27 @@ def get_tracked_user_count():
     return run_users_db(lambda col: col.count_documents({"is_admin": {"$ne": True}}))
 
 
-def remember_user(update):
-    user = update.effective_user
-    if user is None:
-        return
+TRACK_INTERVAL_SECONDS = 600  # bitta foydalanuvchi 10 daqiqada bir marta yoziladi
+_last_tracked = {}
+
+
+def _track_user_safe(user):
     try:
         track_user(user)
     except Exception:
         logger.exception("Foydalanuvchini saqlashda xato yuz berdi")
+
+
+def remember_user(update):
+    """Foydalanuvchini fonda saqlaydi — javobni kechiktirmaydi."""
+    user = update.effective_user
+    if user is None:
+        return
+    now = time.time()
+    if now - _last_tracked.get(user.id, 0) < TRACK_INTERVAL_SECONDS:
+        return
+    _last_tracked[user.id] = now
+    run_in_background(_track_user_safe, user)
 
 
 # ===================== TUGMALAR =====================
@@ -1667,18 +1733,21 @@ async def admin_stat(update, context):
         return
 
     try:
-        total_users = get_tracked_user_count()
-        total_movies = run_db(lambda col: col.count_documents({}))
-        total_folders = run_folders_db(lambda col: col.count_documents({}))
-        total_series = run_series_db(lambda col: col.count_documents({}))
-        last_code, next_code = get_last_and_next_movie_code()
+        (total_users, total_movies, total_folders, total_series,
+         (last_code, next_code)) = await asyncio.gather(
+            db_call(get_tracked_user_count),
+            db_call(run_db, lambda col: col.count_documents({})),
+            db_call(run_folders_db, lambda col: col.count_documents({})),
+            db_call(run_series_db, lambda col: col.count_documents({})),
+            db_call(get_last_and_next_movie_code),
+        )
     except Exception:
         logger.exception("Statistikani olishda xato")
         await reply_service_unavailable(update)
         return
 
     try:
-        total_channels = len(get_required_channels())
+        total_channels = len(await db_call(get_required_channels))
     except Exception:
         total_channels = "?"
 
@@ -2499,13 +2568,13 @@ async def handle_favorite_callback(update, context):
     code = query.data[len("fav:"):]
 
     try:
-        in_fav = is_favorite(user_id, code)
+        in_fav = await db_call(is_favorite, user_id, code)
         if in_fav:
-            remove_from_favorites(user_id, code)
+            await db_call(remove_from_favorites, user_id, code)
             new_text = "🤍 Sevimlilarga qo'shish"
             notice = "Sevimlilardan olib tashlandi."
         else:
-            add_to_favorites(user_id, code)
+            await db_call(add_to_favorites, user_id, code)
             new_text = "❤️ Sevimlilardan chiqarish"
             notice = "❤️ Sevimlilarga qo'shildi!"
     except Exception:
@@ -2539,7 +2608,7 @@ async def show_favorites(update, context):
     user_id = update.message.from_user.id
 
     try:
-        fav_codes = get_favorites(user_id)
+        fav_codes = await db_call(get_favorites, user_id)
     except Exception:
         logger.exception("Sevimlilarni olishda xato")
         await reply_service_unavailable(update)
@@ -2553,11 +2622,12 @@ async def show_favorites(update, context):
         return
 
     try:
-        movies_info = run_db(
+        movies_info = await db_call(
+            run_db,
             lambda col: list(col.find(
                 {"code": {"$in": fav_codes}},
                 {"_id": 0, "code": 1, "nom": 1}
-            ))
+            )),
         )
     except Exception:
         logger.exception("Sevimli kinolar ma'lumotlarini olishda xato")
@@ -2591,9 +2661,12 @@ async def handle_profil(update, context):
         name += f" {user.last_name}"
 
     try:
-        profile = get_user_profile(user.id)
+        profile, fav_codes = await asyncio.gather(
+            db_call(get_user_profile, user.id),
+            db_call(get_favorites, user.id),
+        )
     except Exception:
-        profile = None
+        profile, fav_codes = None, []
 
     first_seen = None
     if profile:
@@ -2607,7 +2680,7 @@ async def handle_profil(update, context):
 
     username = f"@{user.username}" if user.username else "Yo'q"
 
-    fav_count = len(get_favorites(user.id))
+    fav_count = len(fav_codes or [])
     await update.message.reply_text(
         f"👤 <b>Profil</b>\n\n"
         f"📛 Ism: {esc(name.strip() or '-')}\n"
@@ -2621,7 +2694,7 @@ async def handle_profil(update, context):
 
 async def handle_yangi_filmlar(update, context):
     try:
-        movies = get_latest_movies(10)
+        movies = await db_call(get_latest_movies, 10)
     except Exception:
         await reply_service_unavailable(update)
         return
@@ -2672,7 +2745,7 @@ async def handle_kino_search(update, context, query):
         await update.message.reply_text("Kamida 2 ta harf yozing.")
         return
     try:
-        movies = search_movies_by_name(query)
+        movies = await db_call(search_movies_by_name, query)
     except Exception:
         await reply_service_unavailable(update)
         return
@@ -2769,24 +2842,49 @@ SUB_CACHE_SECONDS = 300  # obuna tasdiqlangach 5 daqiqa qayta tekshirilmaydi
 _sub_cache = {}  # {user_id: oxirgi muvaffaqiyatli tekshiruv vaqti}
 
 
+CHANNELS_CACHE_SECONDS = 60
+_channels_cache = {"at": 0.0, "data": None}
+
+
+def get_required_channels_cached():
+    """Kanallar ro'yxati 1 daqiqa xotirada turadi — har bir kod uchun bazaga borilmaydi."""
+    data = _channels_cache["data"]
+    if data is not None and time.time() - _channels_cache["at"] < CHANNELS_CACHE_SECONDS:
+        return data
+    data = get_required_channels()
+    _channels_cache["data"] = data
+    _channels_cache["at"] = time.time()
+    return data
+
+
+def invalidate_subscription_caches():
+    _sub_cache.clear()
+    _channels_cache["data"] = None
+
+
 async def get_unsubscribed_channels(bot, user_id):
     """Foydalanuvchi obuna bo'lmagan majburiy kanallar ro'yxati."""
     checked_at = _sub_cache.get(user_id)
     if checked_at and time.time() - checked_at < SUB_CACHE_SECONDS:
         return []
     try:
-        channels = get_required_channels()
+        channels = await db_call(get_required_channels_cached)
     except Exception:
         logger.exception("Majburiy kanallarni olishda xato")
         return []  # baza ishlamasa foydalanuvchini bloklamaymiz
+    if not channels:
+        return []
 
+    # Barcha kanallar bir vaqtda tekshiriladi
+    results = await asyncio.gather(
+        *(bot.get_chat_member(channel["chat_id"], user_id) for channel in channels),
+        return_exceptions=True,
+    )
     missing = []
-    for channel in channels:
-        try:
-            member = await bot.get_chat_member(channel["chat_id"], user_id)
-        except Exception as exc:
+    for channel, member in zip(channels, results):
+        if isinstance(member, BaseException):
             # Bot kanaldan chiqarilgan bo'lsa — bu kanal tufayli foydalanuvchini to'xtatmaymiz
-            logger.warning("Obunani tekshirib bo'lmadi (kanal=%s): %s", channel.get("chat_id"), exc)
+            logger.warning("Obunani tekshirib bo'lmadi (kanal=%s): %s", channel.get("chat_id"), member)
             continue
         status = str(member.status)
         if status in SUB_OK_STATUSES or (status == "restricted" and getattr(member, "is_member", False)):
@@ -2820,35 +2918,42 @@ async def send_subscription_prompt(target_message, channels, code, kind):
     )
 
 
-async def deliver_movie(update, target_message, code, user_id):
+async def deliver_movie(update, target_message, code, user_id, data=None, in_fav=None, preloaded=False):
     """Bitta kinoni yuborish (kod aniq kino kodi bo'lganda)."""
-    try:
-        data = get_movie(code)
-    except Exception:
-        logger.exception("Kinoni olishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return
+    if not preloaded:
+        try:
+            data, in_fav = await asyncio.gather(db_call(get_movie, code), _fav_lookup(user_id, code))
+        except Exception:
+            logger.exception("Kinoni olishda xato yuz berdi")
+            await reply_service_unavailable(update)
+            return
 
     if not data:
         await target_message.reply_text(movie_not_found_text(code), parse_mode="HTML")
         return
 
-    increment_view_count(code)
-    await send_movie_to_chat(target_message, code, data, user_id=user_id)
+    run_in_background(increment_view_count, code)
+    await send_movie_to_chat(target_message, code, data, user_id=user_id, in_fav=in_fav)
 
 
 async def deliver_code(update, target_message, code, user_id):
-    """Foydalanuvchi yozgan kod: jild -> serial -> oddiy kino tartibida qidiriladi."""
+    """Foydalanuvchi yozgan kod: jild -> serial -> oddiy kino tartibida.
+    Hamma so'rovlar BIR VAQTDA yuboriladi (ketma-ket emas) — javob tezroq keladi."""
     try:
-        folder_data = get_folder_by_code(code)
+        folder_data, series_data, data, in_fav = await asyncio.gather(
+            db_call(get_folder_by_code, code),
+            db_call(get_series_range_by_code, code),
+            db_call(get_movie, code),
+            _fav_lookup(user_id, code),
+        )
     except Exception:
-        logger.exception("Kino jildini qidirishda xato yuz berdi")
+        logger.exception("Kodni qidirishda xato yuz berdi")
         await reply_service_unavailable(update)
         return
 
     if folder_data is not None:
         try:
-            folder_movies = get_movies_for_folder(folder_data["name"])
+            folder_movies = await db_call(get_movies_for_folder, folder_data["name"])
         except Exception:
             logger.exception("Jilddagi kinolarni olishda xato yuz berdi")
             await reply_service_unavailable(update)
@@ -2857,16 +2962,11 @@ async def deliver_code(update, target_message, code, user_id):
             await send_folder_parts_prompt(target_message, folder_data, folder_movies)
             return
 
-    try:
-        series_data = get_series_range_by_code(code)
-    except Exception:
-        logger.exception("Kinoni qidirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return
-
     if series_data is not None:
         try:
-            movies = get_movies_in_range(series_data["start_code_num"], series_data["end_code_num"])
+            movies = await db_call(
+                get_movies_in_range, series_data["start_code_num"], series_data["end_code_num"]
+            )
         except Exception:
             logger.exception("Qismlar guruhidagi kinolarni olishda xato yuz berdi")
             await reply_service_unavailable(update)
@@ -2875,7 +2975,7 @@ async def deliver_code(update, target_message, code, user_id):
             await send_series_parts_prompt(target_message, series_data, movies)
             return
 
-    await deliver_movie(update, target_message, code, user_id)
+    await deliver_movie(update, target_message, code, user_id, data=data, in_fav=in_fav, preloaded=True)
 
 
 async def handle_sub_check_callback(update, context):
@@ -2949,7 +3049,7 @@ async def admin_channels(update, context):
     if update.message.from_user.id not in ADMIN_IDS:
         return
     try:
-        channels = get_required_channels()
+        channels = await db_call(get_required_channels)
     except Exception:
         logger.exception("Kanallar ro'yxatini olishda xato")
         await reply_service_unavailable(update)
@@ -2975,7 +3075,7 @@ async def admin_channel_delete_callback(update, context):
         logger.exception("Kanalni o'chirishda xato")
         await query.answer("Xato yuz berdi.", show_alert=True)
         return
-    _sub_cache.clear()
+    invalidate_subscription_caches()
     await query.answer(notice)
     text, markup = _channels_view(channels)
     try:
@@ -3079,7 +3179,7 @@ async def ch_add_receive(update, context):
         await reply_service_unavailable(update)
         return ConversationHandler.END
 
-    _sub_cache.clear()
+    invalidate_subscription_caches()
     await msg.reply_text(f"✅ «{chat.title}» kanali qo'shildi.", reply_markup=get_admin_menu_keyboard())
     text, markup = _channels_view(channels)
     await msg.reply_text(text, reply_markup=markup, parse_mode="HTML")
@@ -3141,7 +3241,8 @@ def build_application():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN topilmadi. Environment variable sifatida sozlang.")
 
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    # concurrent_updates: bir vaqtda ko'p foydalanuvchiga javob beradi (bittalab navbat kutmaydi)
+    app = ApplicationBuilder().token(BOT_TOKEN).concurrent_updates(64).build()
     app.add_error_handler(log_error)
     telegram_module = importlib.import_module("telegram")
     app.add_handler(
@@ -3341,6 +3442,8 @@ def main():
         logger.info("PORT topilmadi. Bot worker rejimida ishga tushmoqda.")
         set_health_state(service="worker", bot="starting", db="unknown", last_error="")
 
+    # Indekslar fonda yaratiladi — bot ishga tushishini kutdirmaydi
+    threading.Thread(target=ensure_indexes, daemon=True).start()
     run_bot_forever()
 
 
