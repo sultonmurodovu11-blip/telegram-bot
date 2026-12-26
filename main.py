@@ -1136,7 +1136,38 @@ def _instance_name():
     return os.environ.get("RENDER_INSTANCE_ID") or socket.gethostname()
 
 
+CONFLICT_NOTICE_SECONDS = 600
+_last_conflict_notice = 0.0
+
+
+async def notify_conflict(bot):
+    """'Conflict' = bot boshqa joyda ham ishlayapti: kutubxona har urinishda 30 soniyagacha kutadi
+    va javoblar kechikadi — adminlarni ogohlantiramiz (10 daqiqada bir marta)."""
+    global _last_conflict_notice
+    now = time.time()
+    if now - _last_conflict_notice < CONFLICT_NOTICE_SECONDS:
+        return
+    _last_conflict_notice = now
+    text = (
+        "⚠️ DIQQAT: bot boshqa joyda ham ishlayapti (Telegram: Conflict).\n"
+        f"Bu nusxa: {_instance_name()}\n\n"
+        "Shu sabab javoblar 20–30 soniya kechikadi.\n"
+        "Yechim: ortiqcha Render servisini to'xtating yoki @BotFather'da tokenni "
+        "almashtirib (Revoke), yangisini faqat bitta servisga qo'ying."
+    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(chat_id=admin_id, text=text)
+        except Exception:
+            logger.warning("Conflict ogohlantirishini %s ga yuborib bo'lmadi", admin_id)
+
+
 async def log_error(update: object, context):
+    # Telegram'dan xabar olishdagi xatolar ham shu yerga keladi (update = None)
+    if update is None and type(context.error).__name__ == "Conflict":
+        logger.error("Conflict: bot boshqa joyda ham ishlayapti")
+        await notify_conflict(context.bot)
+        return
     logger.exception("Telegram handler error", exc_info=context.error)
     # Admin bosgan tugmada xato bo'lsa — xatoni to'g'ridan-to'g'ri Telegram'da ko'rsatamiz
     try:
@@ -3559,34 +3590,6 @@ def build_application():
     return app
 
 
-CONFLICT_NOTICE_SECONDS = 600
-_last_conflict_notice = 0.0
-
-
-def make_polling_error_callback(app):
-    """Telegram'dan xabar olishdagi xatolar. 'Conflict' = bot boshqa joyda ham ishlayapti:
-    bunda kutubxona har urinishda 30 soniyagacha kutadi va javoblar kechikadi — adminlarni ogohlantiramiz."""
-    def on_error(exc):
-        global _last_conflict_notice
-        logger.error("Telegram'dan xabar olishda xato: %s: %s", type(exc).__name__, exc)
-        if type(exc).__name__ != "Conflict":
-            return
-        now = time.time()
-        if now - _last_conflict_notice < CONFLICT_NOTICE_SECONDS:
-            return
-        _last_conflict_notice = now
-        text = (
-            "⚠️ DIQQAT: bot boshqa joyda ham ishlayapti (Telegram: Conflict).\n"
-            f"Bu nusxa: {_instance_name()}\n\n"
-            "Shu sabab javoblar 20–30 soniya kechikadi.\n"
-            "Yechim: ortiqcha Render servisini to'xtating yoki @BotFather'da tokenni "
-            "almashtirib (Revoke), yangisini faqat bitta servisga qo'ying."
-        )
-        for admin_id in ADMIN_IDS:
-            app.create_task(app.bot.send_message(chat_id=admin_id, text=text))
-    return on_error
-
-
 def run_bot_forever():
     while True:
         try:
@@ -3597,7 +3600,6 @@ def run_bot_forever():
             set_health_state(bot="running", last_error="")
             app.run_polling(
                 bootstrap_retries=-1,
-                error_callback=make_polling_error_callback(app),
                 # chat_join_request — zayafkalarni olish uchun shart
                 allowed_updates=["message", "callback_query", "chat_join_request"],
             )
