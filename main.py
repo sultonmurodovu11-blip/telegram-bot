@@ -119,6 +119,7 @@ DURATION_MAX_LENGTH = 10
 SERIES_CALLBACK_PREFIX = "series_part:"
 
 _broadcast_active = False
+_background_tasks = set()  # fondagi vazifalar (havolasi saqlanmasa Python ularni yo'qotishi mumkin)
 _broadcast_status_message_id = None
 _admin_sent_messages = {}  # {ADMIN_ID: [{"msg_id": int, "chat_id": int, "preview": str}]}
 
@@ -457,7 +458,8 @@ def get_last_and_next_movie_code():
                     }
                 }
             },
-            {"$sort": {"_id": -1}},
+            # Eng katta kod: keyingi tavsiya (katta+1) hech qachon band bo'lmaydi
+            {"$sort": {"code_num": -1}},
             {"$limit": 1},
         ]
         latest = next(col.aggregate(pipeline), None)
@@ -621,7 +623,9 @@ def get_all_user_ids():
     raw = run_users_db(
         lambda col: [
             item["user_id"]
-            for item in col.find({"is_admin": {"$ne": True}}, {"_id": 0, "user_id": 1})
+            for item in col.find(
+                {"is_admin": {"$ne": True}, "blocked": {"$ne": True}}, {"_id": 0, "user_id": 1}
+            )
         ]
     )
     result = []
@@ -878,6 +882,7 @@ def track_user(user):
                     "last_name": user.last_name or "",
                     "is_admin": user.id in ADMIN_IDS,
                     "last_seen_at": now,
+                    "blocked": False,  # yozdi — demak botni bloklamagan
                 },
                 "$setOnInsert": {"first_seen_at": now},
             },
@@ -888,6 +893,15 @@ def track_user(user):
 
 def get_tracked_user_count():
     return run_users_db(lambda col: col.count_documents({"is_admin": {"$ne": True}}))
+
+
+def get_blocked_user_count():
+    return run_users_db(lambda col: col.count_documents({"is_admin": {"$ne": True}, "blocked": True}))
+
+
+def mark_users_blocked(user_ids):
+    if user_ids:
+        run_users_db(lambda col: col.update_many({"user_id": {"$in": list(user_ids)}}, {"$set": {"blocked": True}}))
 
 
 TRACK_INTERVAL_SECONDS = 600  # bitta foydalanuvchi 10 daqiqada bir marta yoziladi
@@ -1215,6 +1229,9 @@ def get_bc_media_skip_keyboard():
 
 # ====================================================
 
+MAX_CODE_RANGE = 1000
+
+
 def parse_codes_input(raw_value):
     normalized = (
         raw_value.replace(",", " ")
@@ -1236,7 +1253,8 @@ def parse_codes_input(raw_value):
             if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
                 start_num = int(parts[0])
                 end_num = int(parts[1])
-                if start_num <= end_num:
+                # Juda katta oraliq (masalan 9-99999999) botni qotirib qo'ymasin
+                if start_num <= end_num and end_num - start_num <= MAX_CODE_RANGE:
                     for code_num in range(start_num, end_num + 1):
                         parsed_codes.add(str(code_num))
                     continue
@@ -1288,6 +1306,14 @@ def _instance_name():
 
 CONFLICT_NOTICE_SECONDS = 600
 _last_conflict_notice = 0.0
+BENIGN_ERRORS = (
+    "query is too old",
+    "query id is invalid",
+    "message is not modified",
+    "message to edit not found",
+    "message can't be deleted",
+    "message to delete not found",
+)
 
 
 async def notify_conflict(bot):
@@ -1317,6 +1343,11 @@ async def log_error(update: object, context):
     if update is None and type(context.error).__name__ == "Conflict":
         logger.error("Conflict: bot boshqa joyda ham ishlayapti")
         await notify_conflict(context.bot)
+        return
+    # Zararsiz xatolar (eski tugma bosildi, xabar o'zgarmadi...) — adminni bezovta qilmaymiz
+    err_text = str(context.error).lower()
+    if any(s in err_text for s in BENIGN_ERRORS):
+        logger.warning("Zararsiz xato: %s", context.error)
         return
     logger.exception("Telegram handler error", exc_info=context.error)
     # Admin bosgan tugmada xato bo'lsa — xatoni to'g'ridan-to'g'ri Telegram'da ko'rsatamiz
@@ -1363,9 +1394,19 @@ async def reply_service_unavailable(update):
 
 # ===================== START =====================
 
+def movie_deep_link(bot, code):
+    """Kinoni to'g'ridan-to'g'ri ochadigan havola: t.me/bot?start=125"""
+    return f"https://t.me/{bot.username}?start={code}"
+
+
 async def start(update, context):
     remember_user(update)
     user_id = update.message.from_user.id
+    # t.me/bot?start=125 havolasi orqali kelgan bo'lsa — kinoni darhol beramiz
+    args = getattr(context, "args", None) or []
+    payload = (args[0] if args else "").strip()
+    match = re.fullmatch(r"(?:kino_?)?(\d{1,12})", payload)
+    deep_code = match.group(1) if match else None
 
     if user_id in ADMIN_IDS:
         await update.message.reply_text(
@@ -1375,19 +1416,31 @@ async def start(update, context):
             reply_markup=get_admin_menu_keyboard(),
             parse_mode="HTML",
         )
-        return
+    elif deep_code:
+        await update.message.reply_text(
+            "🎬 <b>Movie HD</b> — kinongiz tayyorlanmoqda 👇",
+            reply_markup=get_user_menu_keyboard(),
+            parse_mode="HTML",
+        )
+    else:
+        first_name = update.message.from_user.first_name or "do'stim"
+        await update.message.reply_text(
+            f"🎬 <b>Movie HD</b> botiga xush kelibsiz, {esc(first_name)}!\n\n"
+            "Kino olish juda oson:\n"
+            "1️⃣ Kino kodini yuboring — masalan <code>125</code>\n"
+            "2️⃣ Yoki 🔍 <b>Kino qidirish</b> orqali nomini yozing\n\n"
+            f"📲 Yangi kodlar: <a href=\"{esc(INSTAGRAM_CHANNEL_URL)}\">Instagram sahifamiz</a>",
+            reply_markup=get_user_menu_keyboard(),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
 
-    first_name = update.message.from_user.first_name or "do'stim"
-    await update.message.reply_text(
-        f"🎬 <b>Movie HD</b> botiga xush kelibsiz, {esc(first_name)}!\n\n"
-        "Kino olish juda oson:\n"
-        "1️⃣ Kino kodini yuboring — masalan <code>125</code>\n"
-        "2️⃣ Yoki 🔍 <b>Kino qidirish</b> orqali nomini yozing\n\n"
-        f"📲 Yangi kodlar: <a href=\"{esc(INSTAGRAM_CHANNEL_URL)}\">Instagram sahifamiz</a>",
-        reply_markup=get_user_menu_keyboard(),
-        parse_mode="HTML",
-        disable_web_page_preview=True,
-    )
+    if deep_code:
+        missing = await get_unsubscribed_channels(context.bot, user_id)
+        if missing:
+            await send_subscription_prompt(update.message, missing, deep_code, kind="c")
+            return
+        await deliver_code(update, update.message, deep_code, user_id)
 
 
 async def unknown_command(update, context):
@@ -1709,10 +1762,10 @@ async def bc_confirm_callback(update, context):
         user_markup = _build_bc_user_markup(d)
 
         try:
-            user_ids = get_all_user_ids()
+            user_ids = await db_call(get_all_user_ids)
         except Exception:
             logger.exception("Foydalanuvchilar ro'yxatini olishda xato")
-            await query.message.reply_text(SERVICE_UNAVAILABLE_TEXT)
+            await reply_service_unavailable(update)
             return ConversationHandler.END
 
         if not user_ids:
@@ -1723,7 +1776,7 @@ async def bc_confirm_callback(update, context):
             return ConversationHandler.END
 
         total = len(user_ids)
-        taxminiy = round(total * 0.09 / 60)
+        taxminiy = max(1, round(total * 0.06 / 60))
         chat_id = update.effective_chat.id
 
         try:
@@ -1761,24 +1814,46 @@ async def bc_confirm_callback(update, context):
             global _broadcast_active, _broadcast_status_message_id
             sent = 0
             failed = 0
-            blocked = 0
+            blocked_ids = []
+
+            async def send_one(uid):
+                await _send_bc_message_to_user(
+                    bot, int(uid), bc_text, bc_media, bc_media_type, user_markup, parse_mode
+                )
 
             for uid in user_ids:
                 if not _broadcast_active:
                     break
                 try:
-                    await _send_bc_message_to_user(
-                        bot, int(uid), bc_text, bc_media, bc_media_type, user_markup, parse_mode
-                    )
+                    try:
+                        await send_one(uid)
+                    except Exception as e:
+                        if type(e).__name__ != "RetryAfter":
+                            raise
+                        # Telegram "sekinroq" dedi — aytilgan vaqt kutib, qayta urinamiz
+                        ra = getattr(e, "_retry_after", None)
+                        wait = ra.total_seconds() if hasattr(ra, "total_seconds") else float(getattr(e, "retry_after", 5) or 5)
+                        await asyncio.sleep(wait + 1)
+                        await send_one(uid)
                     sent += 1
                 except Exception as e:
                     err = str(e).lower()
-                    if any(k in err for k in ["blocked", "deactivated", "not found", "chat not found"]):
-                        blocked += 1
+                    if type(e).__name__ == "Forbidden" or any(
+                        k in err for k in ["blocked", "deactivated", "chat not found", "user not found"]
+                    ):
+                        blocked_ids.append(int(uid))
                     else:
                         logger.warning(f"Xabar yuborishda xato (user_id={uid}): {e}")
                         failed += 1
-                await asyncio.sleep(0.09)
+                await asyncio.sleep(0.05)
+
+            blocked = len(blocked_ids)
+            if blocked_ids:
+                # Keyingi safar ularga yuborilmaydi; qayta yozishsa — avtomatik qaytadi
+                try:
+                    await db_call(mark_users_blocked, blocked_ids)
+                except Exception:
+                    logger.exception("Bloklaganlarni belgilashda xato")
 
             await _remove_broadcast_stop_button(bot, chat_id, _broadcast_status_message_id)
             stopped_early = not _broadcast_active
@@ -1800,7 +1875,9 @@ async def bc_confirm_callback(update, context):
             except Exception:
                 pass
 
-        asyncio.create_task(do_send())
+        task = asyncio.create_task(do_send())
+        _background_tasks.add(task)  # havola saqlanmasa, Python vazifani yo'qotib qo'yishi mumkin
+        task.add_done_callback(_background_tasks.discard)
         return ConversationHandler.END
 
     return BC_CONFIRM
@@ -1950,7 +2027,10 @@ async def admin_help(update, context):
         f"<b>{ADM_BC_DELETE}</b> — yuborilgan xabarning sizdagi nusxasini o'chirish\n\n"
         f"<b>{ADM_CHANNELS}</b> — majburiy obuna kanallarini qo'shish va o'chirish\n"
         f"<b>{ADM_STAT}</b> — foydalanuvchilar, kinolar va kanallar soni\n"
-        f"<b>{ADM_TOP}</b> — eng ko'p ko'rilgan 20 ta kino\n\n"
+        f"<b>{ADM_TOP}</b> — eng ko'p ko'rilgan 20 ta kino\n"
+        f"<b>{ADM_REPORT}</b> — bugun hozirgacha; to'liq hisobot har kuni 00:00 da o'zi keladi\n\n"
+        "🔗 Kino havolasi: <code>t.me/BOTINGIZ?start=125</code> — bosgan odam kinoni darhol oladi "
+        "(kino saqlanganda havola ko'rsatiladi)\n\n"
         "Istalgan amalni to'xtatish: /cancel"
     )
 
@@ -1981,15 +2061,20 @@ async def admin_stat(update, context):
         total_channels = len(await db_call(get_required_channels))
     except Exception:
         total_channels = "?"
+    try:
+        blocked_users = await db_call(get_blocked_user_count)
+    except Exception:
+        blocked_users = "?"
 
     await update.message.reply_text(
         f"📊 <b>Bot statistikasi</b>\n\n"
         f"👥 Foydalanuvchilar: <b>{total_users}</b>\n"
+        f"🚫 Botni bloklaganlar: <b>{blocked_users}</b> (ommaviy xabar paytida aniqlanadi)\n"
         f"🎬 Kinolar: <b>{total_movies}</b>\n"
         f"📁 Jildlar: <b>{total_folders}</b>\n"
         f"🎞 Serial diapazonlari: <b>{total_series}</b>\n"
         f"🔒 Majburiy kanallar: <b>{total_channels}</b>\n\n"
-        f"🆔 Oxirgi kod: <code>{esc(last_code)}</code>\n"
+        f"🆔 Eng katta kod: <code>{esc(last_code)}</code>\n"
         f"➡️ Keyingi tavsiya: <code>{esc(next_code)}</code>",
         parse_mode="HTML",
     )
@@ -2041,7 +2126,7 @@ async def handle_video(update, context):
     vaqt_info = f"\n⏱️ Davomiylik avtomatik aniqlandi: {context.user_data['vaqt']}" if context.user_data["vaqt_auto"] else ""
 
     await update.message.reply_text(
-        f"Oxirgi kiritilgan kod: {last_code}\n"
+        f"Eng katta kod: {last_code}\n"
         f"Tavsiya etilayotgan kod: {next_code}{vaqt_info}\n\n"
         f"Kodini kiriting yoki quyidagi tugmani bosing:",
         reply_markup=get_kod_suggestion_keyboard(next_code),
@@ -2082,7 +2167,7 @@ async def handle_document(update, context):
         last_code, next_code = "?", "?"
 
     await update.message.reply_text(
-        f"Oxirgi kiritilgan kod: {last_code}\n"
+        f"Eng katta kod: {last_code}\n"
         f"Tavsiya etilayotgan kod: {next_code}\n\n"
         f"Kodini kiriting yoki quyidagi tugmani bosing:",
         reply_markup=get_kod_suggestion_keyboard(next_code),
@@ -2251,6 +2336,7 @@ async def finish_movie_save(update, context, folder_note=None):
         f"Sifat: {d['sifat']}\n"
         f"Til: {d['til']}\n"
         f"Davomiylik: {d['vaqt']}\n"
+        f"🔗 To'g'ridan-to'g'ri havola (Instagram uchun): {movie_deep_link(context.bot, d['kod'])}\n"
         f"{note_text}"
         f"Keyingi kino uchun yana video yoki fayl yuboring.",
         reply_markup=get_admin_menu_keyboard(),
@@ -2415,7 +2501,7 @@ async def jild_get_codes(update, context):
     if not parsed_codes and invalid_tokens:
         await update.message.reply_text(
             f"Noto'g'ri qiymat(lar): {', '.join(invalid_tokens)}\n"
-            "To'g'ri misol: 9 yoki 9 10 11 yoki 9-16",
+            f"To'g'ri misol: 9 yoki 9 10 11 yoki 9-16 (bir oraliqda ko'pi bilan {MAX_CODE_RANGE} ta kod)",
             reply_markup=get_jild_codes_keyboard(),
         )
         return JILD_CODES
@@ -2526,19 +2612,24 @@ async def edit_get_kod(update, context):
         f"Sifat: {data['sifat']}\n"
         f"Til: {data['til']}\n"
         f"Davomiylik: {data['vaqt']}\n\n"
-        f"Yangi nomni kiriting (bo'sh qoldiring saqlash uchun):"
+        f"Yangi nomni kiriting yoki «{KEEP_PREVIOUS_TEXT}» tugmasini bosing:",
+        reply_markup=get_keep_keyboard(),
     )
     return EDIT_NOM
 
 
+def get_keep_keyboard():
+    return ReplyKeyboardMarkup([[KEEP_PREVIOUS_TEXT]], resize_keyboard=True, one_time_keyboard=True)
+
+
 async def edit_get_nom(update, context):
     new_nom = update.message.text.strip()
-    if new_nom:
+    if new_nom and new_nom != KEEP_PREVIOUS_TEXT:
         context.user_data['nom'] = new_nom
     else:
         context.user_data['nom'] = context.user_data['current_data']['nom']
     await update.message.reply_text(
-        "Yangi sifatni tanlang yoki kiriting (bo'sh qoldiring saqlash uchun):",
+        f"Yangi sifatni tanlang yoki «{KEEP_PREVIOUS_TEXT}» tugmasini bosing:",
         reply_markup=get_sifat_keyboard(),
     )
     return EDIT_SIFAT
@@ -2551,7 +2642,7 @@ async def edit_get_sifat(update, context):
     else:
         context.user_data['sifat'] = context.user_data['current_data']['sifat']
     await update.message.reply_text(
-        "Yangi tilni tanlang yoki kiriting (bo'sh qoldiring saqlash uchun):",
+        f"Yangi tilni tanlang yoki «{KEEP_PREVIOUS_TEXT}» tugmasini bosing:",
         reply_markup=get_til_keyboard(),
     )
     return EDIT_TIL
@@ -2568,15 +2659,15 @@ async def edit_get_til(update, context):
     else:
         context.user_data['til'] = context.user_data['current_data']['til']
     await update.message.reply_text(
-        "Yangi davomiylikni kiriting (bo'sh qoldiring saqlash uchun):",
-        reply_markup=ReplyKeyboardRemove(),
+        f"Yangi davomiylikni kiriting (masalan 1:57:36) yoki «{KEEP_PREVIOUS_TEXT}» tugmasini bosing:",
+        reply_markup=get_keep_keyboard(),
     )
     return EDIT_VAQT
 
 
 async def edit_get_vaqt(update, context):
     new_vaqt = update.message.text.strip()
-    if new_vaqt:
+    if new_vaqt and new_vaqt != KEEP_PREVIOUS_TEXT:
         context.user_data['vaqt'] = new_vaqt
     else:
         context.user_data['vaqt'] = context.user_data['current_data']['vaqt']
@@ -2905,7 +2996,7 @@ async def handle_profil(update, context):
 
     if first_seen:
         from datetime import datetime
-        date_str = datetime.fromtimestamp(first_seen).strftime("%d.%m.%Y")
+        date_str = datetime.fromtimestamp(first_seen, REPORT_TZ).strftime("%d.%m.%Y")
     else:
         date_str = "Noma'lum"
 
@@ -3513,15 +3604,37 @@ async def ch_add_receive(update, context):
 
 # ===================== ASOSIY MESSAGE HANDLER =====================
 
+USER_MENU_KEYWORDS = ("profil", "qidirish", "yangi filmlar", "aloqa", "sevimlilar", "reklama")
+
+
+async def non_text_hint(update, context):
+    """Rasm, stiker, ovozli xabar va h.k. — jim qolmaymiz, nima qilish kerakligini aytamiz."""
+    remember_user(update)
+    if update.effective_user.id in ADMIN_IDS:
+        await update.message.reply_text(
+            "Kino qo'shish uchun video yoki fayl (document) yuboring. Boshqa amallar — pastdagi menyuda.",
+            reply_markup=get_admin_menu_keyboard(),
+        )
+        return
+    await update.message.reply_text(
+        "🎬 Kino olish uchun kino kodini raqam bilan yuboring (masalan: <code>125</code>) "
+        "yoki 🔍 <b>Kino qidirish</b> tugmasini bosing.",
+        reply_markup=get_user_menu_keyboard(),
+        parse_mode="HTML",
+    )
+
+
 async def handle_message(update, context):
     remember_user(update)
     user_id = update.message.from_user.id
     text = update.message.text.strip()
 
-    if context.user_data.get("awaiting_search"):
-        context.user_data.pop("awaiting_search")
-        await handle_kino_search(update, context, text)
-        return
+    if context.user_data.pop("awaiting_search", False):
+        # Qidiruv kutilayotganda menyu tugmasi yoki kod yozilsa — qidiruv emas, o'sha amal bajariladi
+        tl0 = text.lower()
+        if not text.isdigit() and not any(k in tl0 for k in USER_MENU_KEYWORDS):
+            await handle_kino_search(update, context, text)
+            return
 
     if not text.isdigit():
         tl = text.lower()
@@ -3748,8 +3861,13 @@ def build_application():
     app.add_handler(CallbackQueryHandler(admin_channels_zayafka_callback, pattern="^ch_zayafka$"))
 
     # Oxirgi handlerlar
-    app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    # Faqat shaxsiy chatda: guruhga qo'shilsa har bir xabarga javob berib, spam qilmasin
+    private = filters.ChatType.PRIVATE
+    app.add_handler(MessageHandler(private & filters.COMMAND, unknown_command))
+    app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(MessageHandler(
+        private & ~filters.TEXT & ~filters.COMMAND & ~filters.StatusUpdate.ALL, non_text_hint
+    ))
     return app
 
 
