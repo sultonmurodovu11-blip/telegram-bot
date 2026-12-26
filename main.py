@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -898,6 +899,10 @@ def _track_user_safe(user):
         track_user(user)
     except Exception:
         logger.exception("Foydalanuvchini saqlashda xato yuz berdi")
+    try:
+        record_daily_active(user.id)
+    except Exception:
+        logger.debug("Kunlik faollikni yozib bo'lmadi", exc_info=True)
 
 
 def remember_user(update):
@@ -906,10 +911,154 @@ def remember_user(update):
     if user is None:
         return
     now = time.time()
-    if now - _last_tracked.get(user.id, 0) < TRACK_INTERVAL_SECONDS:
+    today = report_date_str()
+    last = _last_tracked.get(user.id)
+    # 10 daqiqada bir marta yoziladi, lekin yangi kun boshlansa darhol (kunlik hisobot uchun)
+    if last and last[1] == today and now - last[0] < TRACK_INTERVAL_SECONDS:
         return
-    _last_tracked[user.id] = now
+    _last_tracked[user.id] = (now, today)
     run_in_background(_track_user_safe, user)
+
+
+# ===================== KUNLIK HISOBOT =====================
+
+REPORT_TZ = timezone(timedelta(hours=5))  # Toshkent vaqti (UTC+5)
+
+
+def report_date_str(dt=None):
+    return (dt or datetime.now(REPORT_TZ)).strftime("%Y-%m-%d")
+
+
+def record_daily_active(user_id):
+    get_movies_col()
+    db["daily_active"].update_one(
+        {"date": report_date_str(), "user_id": user_id},
+        {"$setOnInsert": {"at": int(time.time())}},
+        upsert=True,
+    )
+
+
+def record_daily_view(code):
+    get_movies_col()
+    db["daily_views"].update_one(
+        {"date": report_date_str(), "code": code}, {"$inc": {"count": 1}}, upsert=True
+    )
+
+
+def build_daily_report(date_str):
+    """Bir kunlik statistika (bazadan)."""
+    get_movies_col()
+    day_start = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=REPORT_TZ)
+    ts0 = int(day_start.timestamp())
+    ts1 = ts0 + 86400
+    active = db["daily_active"].count_documents({"date": date_str, "user_id": {"$nin": list(ADMIN_IDS)}})
+    new_users = users_col.count_documents(
+        {"first_seen_at": {"$gte": ts0, "$lt": ts1}, "is_admin": {"$ne": True}}
+    )
+    total = next(
+        db["daily_views"].aggregate([
+            {"$match": {"date": date_str}},
+            {"$group": {"_id": None, "sum": {"$sum": "$count"}}},
+        ]),
+        {"sum": 0},
+    )["sum"]
+    top = list(db["daily_views"].find({"date": date_str}, {"_id": 0, "code": 1, "count": 1}).sort("count", -1).limit(5))
+    names = {
+        m["code"]: m.get("nom", "-")
+        for m in movies_col.find({"code": {"$in": [t["code"] for t in top]}}, {"_id": 0, "code": 1, "nom": 1})
+    }
+    for item in top:
+        item["nom"] = names.get(item["code"], "o'chirilgan kino")
+    return {"date": date_str, "active": active, "new_users": new_users, "total_views": total, "top": top}
+
+
+def format_daily_report(report, title="Kunlik hisobot"):
+    day = datetime.strptime(report["date"], "%Y-%m-%d").strftime("%d.%m.%Y")
+    lines = [
+        f"📊 <b>{title}</b> — {day}\n",
+        f"👥 Botdan foydalanganlar: <b>{report['active']}</b> ta odam",
+        f"🆕 Yangi qo'shilganlar: <b>{report['new_users']}</b> ta",
+        f"🎬 Yuborilgan kinolar: <b>{report['total_views']}</b> ta",
+    ]
+    top = report["top"]
+    if top:
+        best = top[0]
+        lines.append(
+            f"\n🏆 Eng ko'p kod yozilgan kino:\n«{esc(best['nom'])}» (kod <code>{esc(best['code'])}</code>) — "
+            f"<b>{best['count']}</b> ta"
+        )
+        if len(top) > 1:
+            lines.append("\n<b>Top 5:</b>")
+            for index, item in enumerate(top, start=1):
+                lines.append(f"{index}. {esc(item['nom'])} ({esc(item['code'])}) — {item['count']} ta")
+    else:
+        lines.append("\nBu kunda hali kino so'ralmagan.")
+    return "\n".join(lines)
+
+
+def claim_report_send(date_str):
+    """Shu kun hisoboti hali yuborilmagan bo'lsa True (bir nechta nusxa/qayta ishga tushishda takrorlanmaydi)."""
+    get_movies_col()
+    result = db["daily_reports"].update_one(
+        {"date": date_str}, {"$setOnInsert": {"sent_at": int(time.time())}}, upsert=True
+    )
+    return result.upserted_id is not None
+
+
+async def send_daily_report(bot, date_str, only_if_activity=False):
+    try:
+        report = await db_call(build_daily_report, date_str)
+        if only_if_activity and not (report["active"] or report["total_views"]):
+            return
+        if not await db_call(claim_report_send, date_str):
+            return  # bu kun hisoboti allaqachon yuborilgan
+    except Exception:
+        logger.exception("Kunlik hisobotni tayyorlashda xato")
+        return
+    text = format_daily_report(report)
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML")
+        except Exception:
+            logger.warning("Kunlik hisobotni %s ga yuborib bo'lmadi", admin_id)
+
+
+async def daily_report_loop(app):
+    """Har kuni 00:00 da (Toshkent) o'tgan kun hisobotini adminlarga yuboradi."""
+    # Bot 00:00 da ishlamay turgan bo'lsa (uxlagan/qayta ishga tushgan) — kechagi hisobotni hozir yuboramiz
+    yesterday = report_date_str(datetime.now(REPORT_TZ) - timedelta(days=1))
+    await send_daily_report(app.bot, yesterday, only_if_activity=True)
+    while True:
+        now = datetime.now(REPORT_TZ)
+        next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        await asyncio.sleep((next_midnight - now).total_seconds() + 2)
+        await send_daily_report(app.bot, report_date_str(next_midnight - timedelta(days=1)))
+
+
+async def _post_init(app):
+    app.bot_data["report_task"] = asyncio.create_task(daily_report_loop(app))
+
+
+async def _post_shutdown(app):
+    task = app.bot_data.get("report_task")
+    if task is not None:
+        task.cancel()
+
+
+async def admin_today_report(update, context):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    try:
+        report = await db_call(build_daily_report, report_date_str())
+    except Exception:
+        logger.exception("Bugungi hisobotni olishda xato")
+        await reply_service_unavailable(update)
+        return
+    await update.message.reply_text(
+        format_daily_report(report, title="Bugungi hisobot (hozirgacha)")
+        + "\n\n<i>To'liq hisobot har kuni 00:00 da keladi.</i>",
+        parse_mode="HTML",
+    )
 
 
 # ===================== TUGMALAR =====================
@@ -1011,9 +1160,10 @@ ADM_SERIES = "🎞 Seriallar"
 ADM_STAT = "📊 Statistika"
 ADM_TOP = "🏆 Top kinolar"
 ADM_HELP = "ℹ️ Yordam"
+ADM_REPORT = "📈 Bugungi hisobot"
 ADMIN_BUTTONS = [
     ADM_ADD, ADM_EDIT, ADM_DELETE, ADM_JILD, ADM_BROADCAST, ADM_BC_DELETE,
-    ADM_CHANNELS, ADM_SERIES, ADM_STAT, ADM_TOP, ADM_HELP,
+    ADM_CHANNELS, ADM_SERIES, ADM_STAT, ADM_TOP, ADM_HELP, ADM_REPORT,
 ]
 
 
@@ -1025,7 +1175,7 @@ def get_admin_menu_keyboard():
             [ADM_BROADCAST, ADM_BC_DELETE],
             [ADM_CHANNELS, ADM_SERIES],
             [ADM_STAT, ADM_TOP],
-            [ADM_HELP],
+            [ADM_REPORT, ADM_HELP],
         ],
         resize_keyboard=True,
         one_time_keyboard=False,
@@ -2855,6 +3005,10 @@ def increment_view_count(code):
         ))
     except Exception:
         pass
+    try:
+        record_daily_view(code)  # kunlik hisobot uchun
+    except Exception:
+        logger.debug("Kunlik ko'rishni yozib bo'lmadi", exc_info=True)
 
 
 async def admin_top_movies(update, context):
@@ -3413,7 +3567,14 @@ def build_application():
         raise RuntimeError("BOT_TOKEN topilmadi. Environment variable sifatida sozlang.")
 
     # concurrent_updates: bir vaqtda ko'p foydalanuvchiga javob beradi (bittalab navbat kutmaydi)
-    app = ApplicationBuilder().token(BOT_TOKEN).concurrent_updates(64).build()
+    app = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(64)
+        .post_init(_post_init)          # kunlik hisobot (00:00) shu yerda ishga tushadi
+        .post_shutdown(_post_shutdown)
+        .build()
+    )
     app.add_error_handler(log_error)
     telegram_module = importlib.import_module("telegram")
     app.add_handler(
@@ -3560,6 +3721,8 @@ def build_application():
     app.add_handler(MessageHandler(admin_button(ADM_STAT), admin_stat))
     app.add_handler(MessageHandler(admin_button(ADM_TOP), admin_top_movies))
     app.add_handler(MessageHandler(admin_button(ADM_HELP), admin_help))
+    app.add_handler(MessageHandler(admin_button(ADM_REPORT), admin_today_report))
+    app.add_handler(CommandHandler("hisobot", admin_today_report))
 
     # Conversation handlerlar
     # broadcast_conv birinchi turadi: aks holda ommaviy xabar uchun yuborilgan
