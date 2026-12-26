@@ -16,7 +16,10 @@ except ImportError:
     from .keep_alive import keep_alive, set_health_state
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "7632259162"))
+# Bir nechta admin: Render'da ADMIN_ID = "7632259162,6102256074" (vergul yoki bo'shliq bilan)
+_admin_id_list = [int(x) for x in re.findall(r"\d+", os.environ.get("ADMIN_ID", ""))] or [7632259162, 6102256074]
+ADMIN_IDS = set(_admin_id_list)
+ADMIN_ID = _admin_id_list[0]  # asosiy admin (ichki ro'yxatlar kaliti uchun)
 DEFAULT_INSTAGRAM_URL = "https://www.instagram.com/kinotop.bot/"
 INSTAGRAM_CHANNEL_URL = os.environ.get("INSTAGRAM_CHANNEL_URL", "").strip() or DEFAULT_INSTAGRAM_URL
 
@@ -575,7 +578,7 @@ def get_verification_keyboard():
 
 def get_movie_reply_markup(code, user_id=None):
     rows = []
-    if user_id is not None and user_id != ADMIN_ID:
+    if user_id is not None and user_id not in ADMIN_IDS:
         try:
             in_fav = is_favorite(user_id, code)
         except Exception:
@@ -711,7 +714,7 @@ def track_user(user):
                     "username": user.username or "",
                     "first_name": user.first_name or "",
                     "last_name": user.last_name or "",
-                    "is_admin": user.id == ADMIN_ID,
+                    "is_admin": user.id in ADMIN_IDS,
                     "last_seen_at": now,
                 },
                 "$setOnInsert": {"first_seen_at": now},
@@ -951,7 +954,7 @@ async def start(update, context):
     remember_user(update)
     user_id = update.message.from_user.id
 
-    if user_id == ADMIN_ID:
+    if user_id in ADMIN_IDS:
         await update.message.reply_text(
             "Salom Admin! Movie HD botiga xush kelibsiz!\n\n"
             "Kino qo'shish uchun video yoki fayl yuboring.",
@@ -1008,7 +1011,7 @@ async def _remove_broadcast_stop_button(bot, chat_id, message_id):
 async def admin_broadcast_start(update, context):
     remember_user(update)
     user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+    if user_id not in ADMIN_IDS:
         return ConversationHandler.END
 
     if _broadcast_active:
@@ -1264,7 +1267,7 @@ async def bc_confirm_callback(update, context):
         return
     await query.answer()
 
-    if update.effective_user.id != ADMIN_ID:
+    if update.effective_user.id not in ADMIN_IDS:
         return
 
     if query.data == "bc_cancel":
@@ -1395,7 +1398,7 @@ async def admin_broadcast_stop_callback(update, context):
         return
     await query.answer("⛔ To'xtatilmoqda...", show_alert=False)
 
-    if update.effective_user.id != ADMIN_ID:
+    if update.effective_user.id not in ADMIN_IDS:
         return
 
     _broadcast_active = False
@@ -1418,7 +1421,7 @@ async def admin_delete_menu(update, context):
     global _admin_sent_messages
     remember_user(update)
     user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+    if user_id not in ADMIN_IDS:
         return
 
     msgs = _admin_sent_messages.get(ADMIN_ID, [])
@@ -1455,7 +1458,7 @@ async def admin_delete_bc_callback(update, context):
     query = update.callback_query
     await query.answer()
 
-    if update.effective_user.id != ADMIN_ID:
+    if update.effective_user.id not in ADMIN_IDS:
         return
 
     msgs = _admin_sent_messages.get(ADMIN_ID, [])
@@ -1518,7 +1521,7 @@ async def admin_delete_bc_callback(update, context):
 async def admin_help(update, context):
     remember_user(update)
     user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+    if user_id not in ADMIN_IDS:
         return
 
     help_text = (
@@ -1550,7 +1553,7 @@ async def admin_help(update, context):
 async def admin_stat(update, context):
     remember_user(update)
     user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+    if user_id not in ADMIN_IDS:
         return
 
     try:
@@ -1586,7 +1589,7 @@ async def admin_stat(update, context):
 
 async def handle_video(update, context):
     user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+    if user_id not in ADMIN_IDS:
         return
 
     context.user_data["file_id"] = update.message.video.file_id
@@ -1638,7 +1641,7 @@ async def handle_video(update, context):
 
 async def handle_document(update, context):
     user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+    if user_id not in ADMIN_IDS:
         return
 
     context.user_data["file_id"] = update.message.document.file_id
@@ -1958,7 +1961,7 @@ async def handle_folder_pick(update, context):
 async def jild_start(update, context):
     remember_user(update)
     user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+    if user_id not in ADMIN_IDS:
         return ConversationHandler.END
 
     context.user_data["jild_codes"] = []
@@ -2088,7 +2091,7 @@ async def cancel(update, context):
 async def edit_start(update, context):
     remember_user(update)
     user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+    if user_id not in ADMIN_IDS:
         return
     await update.message.reply_text("Tahrirlash uchun kino kodini kiriting:")
     return EDIT_KOD
@@ -2194,7 +2197,7 @@ async def edit_get_vaqt(update, context):
 
 async def delete_movie(update, context):
     user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+    if user_id not in ADMIN_IDS:
         return
     if not context.args:
         await update.message.reply_text("Ishlatish: /delete <kod>")
@@ -2220,7 +2223,7 @@ async def delete_movie(update, context):
 
 async def show_user_count(update, context):
     user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+    if user_id not in ADMIN_IDS:
         return
     if not context.args or context.args[0] != "777":
         await update.message.reply_text("Ishlatish: /foydalanuvchi 777")
@@ -2239,7 +2242,7 @@ async def show_user_count(update, context):
 async def list_series_ranges(update, context):
     remember_user(update)
     user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+    if user_id not in ADMIN_IDS:
         return
 
     try:
@@ -2497,7 +2500,7 @@ def increment_view_count(code):
 async def admin_top_movies(update, context):
     remember_user(update)
     user_id = update.message.from_user.id
-    if user_id != ADMIN_ID:
+    if user_id not in ADMIN_IDS:
         return
 
     limit = 20
@@ -2730,7 +2733,7 @@ def _channels_view(channels):
 
 async def admin_channels(update, context):
     remember_user(update)
-    if update.message.from_user.id != ADMIN_ID:
+    if update.message.from_user.id not in ADMIN_IDS:
         return
     try:
         channels = get_required_channels()
@@ -2744,7 +2747,7 @@ async def admin_channels(update, context):
 
 async def admin_channel_delete_callback(update, context):
     query = update.callback_query
-    if update.effective_user.id != ADMIN_ID:
+    if update.effective_user.id not in ADMIN_IDS:
         await query.answer()
         return
     try:
@@ -2765,7 +2768,7 @@ async def admin_channel_delete_callback(update, context):
 
 
 async def ch_add_start(update, context):
-    if update.effective_user.id != ADMIN_ID:
+    if update.effective_user.id not in ADMIN_IDS:
         if update.callback_query:
             await update.callback_query.answer()
         return ConversationHandler.END
@@ -2896,7 +2899,7 @@ async def handle_message(update, context):
         elif "reklama" in tl:
             await handle_reklama(update, context)
         else:
-            menu = get_admin_menu_keyboard() if user_id == ADMIN_ID else get_user_menu_keyboard()
+            menu = get_admin_menu_keyboard() if user_id in ADMIN_IDS else get_user_menu_keyboard()
             await update.message.reply_text(
                 "🤔 Tushunmadim.\n\n"
                 "Kino kodini yuboring (masalan: <code>125</code>) yoki pastdagi menyudan foydalaning.",
@@ -2927,19 +2930,19 @@ def build_application():
     # Kino qo'shish conversation
     conv = ConversationHandler(
         entry_points=[
-            MessageHandler(filters.VIDEO & filters.User(ADMIN_ID), handle_video),
-            MessageHandler(filters.Document.ALL & filters.User(ADMIN_ID), handle_document),
+            MessageHandler(filters.VIDEO & filters.User(user_id=ADMIN_IDS), handle_video),
+            MessageHandler(filters.Document.ALL & filters.User(user_id=ADMIN_IDS), handle_document),
         ],
         states={
-            KOD_VAQT: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), get_kod_vaqt)],
-            NOM:       [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), get_nom)],
-            SIFAT:     [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), get_sifat)],
-            TIL:       [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), get_til)],
-            VAQT:      [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), get_vaqt)],
-            CONFIRM:   [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), confirm_save)],
-            FOLDER_CHOICE: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), handle_folder_choice)],
-            FOLDER_CREATE: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), handle_folder_create)],
-            FOLDER_PICK:   [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), handle_folder_pick)],
+            KOD_VAQT: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), get_kod_vaqt)],
+            NOM:       [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), get_nom)],
+            SIFAT:     [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), get_sifat)],
+            TIL:       [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), get_til)],
+            VAQT:      [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), get_vaqt)],
+            CONFIRM:   [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), confirm_save)],
+            FOLDER_CHOICE: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), handle_folder_choice)],
+            FOLDER_CREATE: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), handle_folder_create)],
+            FOLDER_PICK:   [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), handle_folder_pick)],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
         per_message=False,
@@ -2950,11 +2953,11 @@ def build_application():
     edit_conv = ConversationHandler(
         entry_points=[CommandHandler("edit", edit_start)],
         states={
-            EDIT_KOD:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), edit_get_kod)],
-            EDIT_NOM:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), edit_get_nom)],
-            EDIT_SIFAT:[MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), edit_get_sifat)],
-            EDIT_TIL:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), edit_get_til)],
-            EDIT_VAQT: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), edit_get_vaqt)],
+            EDIT_KOD:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), edit_get_kod)],
+            EDIT_NOM:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), edit_get_nom)],
+            EDIT_SIFAT:[MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), edit_get_sifat)],
+            EDIT_TIL:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), edit_get_til)],
+            EDIT_VAQT: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), edit_get_vaqt)],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
         allow_reentry=True,
@@ -2964,8 +2967,8 @@ def build_application():
     jild_conv = ConversationHandler(
         entry_points=[CommandHandler("jild", jild_start)],
         states={
-            JILD_CODES: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), jild_get_codes)],
-            JILD_NAME:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), jild_get_name)],
+            JILD_CODES: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), jild_get_codes)],
+            JILD_NAME:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), jild_get_name)],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
         allow_reentry=True,
@@ -2976,22 +2979,22 @@ def build_application():
         entry_points=[CommandHandler("adminlik", admin_broadcast_start)],
         states={
             BC_GET_TEXT: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), bc_get_text),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), bc_get_text),
             ],
             BC_GET_MEDIA: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), bc_get_media),
-                MessageHandler(filters.PHOTO & filters.User(ADMIN_ID), bc_get_media),
-                MessageHandler(filters.ANIMATION & filters.User(ADMIN_ID), bc_get_media),
-                MessageHandler(filters.VIDEO & filters.User(ADMIN_ID), bc_get_media),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), bc_get_media),
+                MessageHandler(filters.PHOTO & filters.User(user_id=ADMIN_IDS), bc_get_media),
+                MessageHandler(filters.ANIMATION & filters.User(user_id=ADMIN_IDS), bc_get_media),
+                MessageHandler(filters.VIDEO & filters.User(user_id=ADMIN_IDS), bc_get_media),
             ],
             BC_ASK_BUTTON: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), bc_ask_button),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), bc_ask_button),
             ],
             BC_GET_URL: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), bc_get_url),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), bc_get_url),
             ],
             BC_GET_BTN_NAME: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), bc_get_btn_name),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), bc_get_btn_name),
             ],
             BC_CONFIRM: [
                 CallbackQueryHandler(bc_confirm_callback, pattern="^bc_"),
@@ -3010,7 +3013,7 @@ def build_application():
         states={
             CH_ADD: [
                 MessageHandler(
-                    filters.User(ADMIN_ID) & ((filters.TEXT & ~filters.COMMAND) | filters.FORWARDED),
+                    filters.User(user_id=ADMIN_IDS) & ((filters.TEXT & ~filters.COMMAND) | filters.FORWARDED),
                     ch_add_receive,
                 ),
             ],
