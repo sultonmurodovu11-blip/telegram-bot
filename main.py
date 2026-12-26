@@ -93,6 +93,7 @@ folders_col = None
 users_col = None
 channels_col = None
 SERVICE_UNAVAILABLE_TEXT = "Serverda vaqtincha muammo bor. Keyinroq yana urinib ko'ring."
+BOT_STARTED_AT = time.time()
 DEFAULT_SIFAT = os.environ.get("DEFAULT_SIFAT", "720p").strip() or "720p"
 DEFAULT_TIL = os.environ.get("DEFAULT_TIL", "O'zbek").strip() or "O'zbek"
 DEFAULT_VAQT = os.environ.get("DEFAULT_VAQT", "-").strip() or "-"
@@ -2301,6 +2302,27 @@ async def admin_add_hint(update, context):
     )
 
 
+async def instance_status(update, context):
+    """/holat — qaysi server nusxasi javob berayotganini ko'rsatadi (ikki nusxa ishlasa bilinadi)."""
+    import socket
+    from datetime import datetime, timezone
+
+    uid = update.effective_user.id
+    host = socket.gethostname()
+    started = datetime.fromtimestamp(BOT_STARTED_AT, timezone.utc).strftime("%d.%m %H:%M:%S")
+    await update.message.reply_text(
+        "🛠 <b>Bot holati</b>\n\n"
+        f"🖥 Servis: <code>{esc(os.environ.get('RENDER_SERVICE_NAME') or host)}</code>\n"
+        f"🔢 Nusxa: <code>{esc(os.environ.get('RENDER_INSTANCE_ID') or host)}</code>\n"
+        f"📦 Kod versiyasi: <code>{esc((os.environ.get('RENDER_GIT_COMMIT') or '-')[:7])}</code>\n"
+        f"⏱ Ishga tushgan: {started} (UTC)\n\n"
+        f"👤 Sizning ID: <code>{uid}</code>\n"
+        f"🔑 Admin: {'ha ✅' if uid in ADMIN_IDS else 'yoq ❌'}\n"
+        f"👥 Bu nusxadagi adminlar soni: {len(ADMIN_IDS)}",
+        parse_mode="HTML",
+    )
+
+
 async def cancel_any(update, context):
     """Hech qanday jarayon bo'lmaganda ham /cancel javob bersin."""
     is_admin = update.effective_user.id in ADMIN_IDS
@@ -3136,6 +3158,7 @@ def build_application():
 
     # Commandlar
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("holat", instance_status))
     app.add_handler(CommandHandler("kanallar", admin_channels))
     app.add_handler(CommandHandler("delete", delete_movie))
     app.add_handler(CommandHandler("foydalanuvchi", show_user_count))
