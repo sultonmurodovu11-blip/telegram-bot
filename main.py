@@ -3103,7 +3103,7 @@ async def ch_add_start(update, context):
         target = update.message
     await target.reply_text(
         "➕ <b>Kanal qo'shish</b>\n\n"
-        "1. Botni kanalga <b>admin</b> qiling.\n"
+        f"1. Aynan shu botni — <b>@{esc(context.bot.username)}</b> — kanalga <b>admin</b> qiling.\n"
         "2. Keyin quyidagilardan birini yuboring:\n"
         "• kanal username'i — <code>@kanalim</code>\n"
         "• kanal ID'si — <code>-1001234567890</code>\n"
@@ -3153,13 +3153,17 @@ async def ch_add_receive(update, context):
         me = await context.bot.get_chat_member(chat.id, context.bot.id)
     except Exception as exc:
         await msg.reply_text(
-            f"⚠️ Kanal topilmadi yoki bot kanalga qo'shilmagan.\n({exc})\n\n"
-            "Botni kanalga admin qilib, qayta yuboring yoki /cancel bosing."
+            f"⚠️ @{context.bot.username} bu kanalga qo'shilmagan.\n({exc})\n\n"
+            f"Kanal → Administrators → Add Admin → @{context.bot.username} ni admin qiling "
+            "(boshqa botni emas), keyin postni qayta yuboring yoki /cancel bosing."
         )
         return CH_ADD
 
     if str(me.status) not in ("administrator", "creator"):
-        await msg.reply_text("⚠️ Bot bu kanalda admin emas. Avval botni admin qiling, keyin qayta yuboring.")
+        await msg.reply_text(
+            f"⚠️ @{context.bot.username} bu kanalda oddiy a'zo, admin emas. "
+            "Uni admin qiling, keyin qayta yuboring."
+        )
         return CH_ADD
 
     link = f"https://t.me/{chat.username}" if chat.username else getattr(chat, "invite_link", None)
