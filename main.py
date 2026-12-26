@@ -7,6 +7,7 @@ import importlib
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1124,10 +1125,16 @@ async def log_incoming_update(update, context):
 
 
 async def reply_service_unavailable(update):
+    # except bloki ichidan chaqiriladi: adminlarga xatoning aniq sababi ham ko'rsatiladi
+    exc = sys.exc_info()[1]
+    text = SERVICE_UNAVAILABLE_TEXT
+    user = getattr(update, "effective_user", None)
+    if exc is not None and user is not None and user.id in ADMIN_IDS:
+        text += f"\n\n🛠 Admin uchun ({_instance_name()}):\n{type(exc).__name__}: {str(exc)[:400]}"
     if update.message:
-        await update.message.reply_text(SERVICE_UNAVAILABLE_TEXT)
+        await update.message.reply_text(text)
     elif update.callback_query and update.callback_query.message:
-        await update.callback_query.message.reply_text(SERVICE_UNAVAILABLE_TEXT)
+        await update.callback_query.message.reply_text(text)
 
 
 # ===================== START =====================
