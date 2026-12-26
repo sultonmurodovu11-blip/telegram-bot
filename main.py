@@ -205,9 +205,30 @@ def ensure_indexes():
         folders_col.create_index("codes")
         folders_col.create_index("name")
         series_col.create_index([("start_code_num", 1), ("end_code_num", 1)])
+        db["join_requests"].create_index([("user_id", 1), ("chat_id", 1)])
         logger.info("MongoDB indekslari tayyor")
     except Exception:
         logger.exception("MongoDB indekslarini yaratishda xato (bot baribir ishlaydi)")
+
+
+def save_join_request(chat_id, user_id):
+    """Zayafka: foydalanuvchi kanalga qo'shilish so'rovi yubordi."""
+    get_movies_col()
+    db["join_requests"].update_one(
+        {"chat_id": chat_id, "user_id": user_id},
+        {"$set": {"at": int(time.time())}},
+        upsert=True,
+    )
+
+
+def get_join_requested_chat_ids(user_id, chat_ids):
+    get_movies_col()
+    return {
+        doc["chat_id"]
+        for doc in db["join_requests"].find(
+            {"user_id": user_id, "chat_id": {"$in": list(chat_ids)}}, {"chat_id": 1, "_id": 0}
+        )
+    }
 
 
 def run_db(operation):
@@ -326,7 +347,29 @@ def _normalize_channel(doc):
         "title": str(doc.get("title") or doc.get("name") or (f"@{username}" if username else chat_id)),
         "username": username,
         "link": str(link),
+        "join_request": bool(doc.get("join_request")),
     }
+
+
+def set_channel_join_link(doc_id, chat_id, link):
+    key = doc_id
+    try:
+        key = importlib.import_module("bson").ObjectId(doc_id)
+    except Exception:
+        pass
+    run_channels_db(
+        lambda col: col.update_one(
+            {"_id": key}, {"$set": {"chat_id": chat_id, "link": link, "join_request": True}}
+        )
+    )
+
+
+def channels_needing_join_link(channels):
+    """Yopiq kanal (username yo'q), lekin hali oddiy havola bilan saqlangan."""
+    return [
+        c for c in channels
+        if isinstance(c["chat_id"], int) and not c.get("username") and not c.get("join_request")
+    ]
 
 
 def get_required_channels():
@@ -2898,9 +2941,31 @@ async def get_unsubscribed_channels(bot, user_id):
             continue
         missing.append(channel)
 
+    # Zayafka kanallar: qo'shilish so'rovi yuborgan foydalanuvchi obuna bo'lgan hisoblanadi
+    numeric_ids = [c["chat_id"] for c in missing if isinstance(c["chat_id"], int)]
+    if numeric_ids:
+        try:
+            requested = await db_call(get_join_requested_chat_ids, user_id, numeric_ids)
+        except Exception:
+            logger.exception("Zayafkalarni tekshirishda xato")
+            requested = set()
+        missing = [c for c in missing if c["chat_id"] not in requested]
+
     if not missing:
         _sub_cache[user_id] = time.time()
     return missing
+
+
+async def handle_join_request(update, context):
+    """Kanalga qo'shilish so'rovi (zayafka) keldi — saqlab qo'yamiz. So'rov tasdiqlanmaydi, kanalda kutib turadi."""
+    req = update.chat_join_request
+    if req is None:
+        return
+    try:
+        await db_call(save_join_request, req.chat.id, req.from_user.id)
+        logger.info("Zayafka: user=%s kanal=%s", req.from_user.id, req.chat.id)
+    except Exception:
+        logger.exception("Zayafkani saqlashda xato")
 
 
 def get_subscription_keyboard(channels, kind, code):
@@ -2919,7 +2984,8 @@ def get_subscription_keyboard(channels, kind, code):
 async def send_subscription_prompt(target_message, channels, code, kind):
     await target_message.reply_text(
         "🔒 <b>Kinoni olish uchun kanallarimizga obuna bo'ling</b>\n\n"
-        "Quyidagi kanallarga obuna bo'lib, so'ng «✅ Obuna bo'ldim» tugmasini bosing 👇",
+        "Quyidagi kanallarga obuna bo'ling (yopiq kanalda «Qo'shilish so'rovi»ni yuborish kifoya), "
+        "so'ng «✅ Obuna bo'ldim» tugmasini bosing 👇",
         reply_markup=get_subscription_keyboard(channels, kind, code),
         parse_mode="HTML",
     )
@@ -3029,7 +3095,8 @@ def _channels_view(channels):
         for index, channel in enumerate(channels, start=1):
             show_uname = channel.get("username") and channel.get("title") != f"@{channel['username']}"
             uname = f" (@{esc(channel['username'])})" if show_uname else ""
-            lines.append(f"{index}. {esc(channel.get('title') or channel['chat_id'])}{uname}")
+            badge = " 🔐 zayafka" if channel.get("join_request") else ""
+            lines.append(f"{index}. {esc(channel.get('title') or channel['chat_id'])}{uname}{badge}")
         lines.append("\nO'chirish uchun ❌ tugmasini bosing.")
     else:
         lines.append("\nHali kanal qo'shilmagan.")
@@ -3045,6 +3112,14 @@ def _channels_view(channels):
         )]
         for index, channel in enumerate(channels, start=1)
     ]
+    need_join = channels_needing_join_link(channels)
+    if need_join:
+        lines.append(
+            f"\n⚠️ {len(need_join)} ta yopiq kanalda oddiy havola turibdi — foydalanuvchi so'rovsiz kirib ketadi."
+        )
+        rows.append([InlineKeyboardButton(
+            f"🔄 Yopiq kanallarni zayafkaga o'tkazish ({len(need_join)})", callback_data="ch_zayafka"
+        )])
     if _invalid_channel_docs:
         rows.append([InlineKeyboardButton("🧹 Noto'g'ri yozuvlarni o'chirish", callback_data="ch_clean")])
     rows.append([InlineKeyboardButton("➕ Kanal qo'shish", callback_data="ch_add")])
@@ -3089,6 +3164,47 @@ async def admin_channel_delete_callback(update, context):
         await query.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
     except Exception:
         pass
+
+
+async def admin_channels_zayafka_callback(update, context):
+    """Avval oddiy havola bilan saqlangan yopiq kanallarga zayafka havolasini yaratib qo'yadi."""
+    query = update.callback_query
+    if update.effective_user.id not in ADMIN_IDS:
+        await query.answer()
+        return
+    await query.answer("⏳ Havolalar yaratilmoqda...")
+    try:
+        channels = await db_call(get_required_channels)
+    except Exception:
+        logger.exception("Kanallarni olishda xato")
+        await reply_service_unavailable(update)
+        return
+
+    done, failed = 0, []
+    for channel in channels_needing_join_link(channels):
+        try:
+            invite = await context.bot.create_chat_invite_link(
+                channel["chat_id"], name="Majburiy obuna (bot)", creates_join_request=True
+            )
+            await db_call(set_channel_join_link, channel["doc_id"], channel["chat_id"], invite.invite_link)
+            done += 1
+        except Exception as exc:
+            failed.append(f"• {channel.get('title')}: {exc}")
+
+    invalidate_subscription_caches()
+    report = f"🔄 Zayafkaga o'tkazildi: {done} ta."
+    if failed:
+        report += (
+            "\n\nO'tkazib bo'lmadi:\n" + "\n".join(failed)
+            + f"\n\n@{context.bot.username} shu kanallarda admin va «Invite users via link» huquqi borligini tekshiring."
+        )
+    await query.message.reply_text(report)
+    try:
+        channels = await db_call(get_required_channels)
+        text, markup = _channels_view(channels)
+        await query.message.reply_text(text, reply_markup=markup, parse_mode="HTML")
+    except Exception:
+        logger.exception("Kanallar ro'yxatini yangilashda xato")
 
 
 async def ch_add_start(update, context):
@@ -3166,14 +3282,21 @@ async def ch_add_receive(update, context):
         )
         return CH_ADD
 
-    link = f"https://t.me/{chat.username}" if chat.username else getattr(chat, "invite_link", None)
-    if not link:
+    join_request = False
+    if chat.username:
+        link = f"https://t.me/{chat.username}"
+    else:
+        # Yopiq kanal: "Qo'shilish so'rovi" (zayafka) havolasi — foydalanuvchi to'g'ridan-to'g'ri kirmaydi
         try:
-            link = await context.bot.export_chat_invite_link(chat.id)
-        except Exception:
+            invite = await context.bot.create_chat_invite_link(
+                chat.id, name="Majburiy obuna (bot)", creates_join_request=True
+            )
+            link = invite.invite_link
+            join_request = True
+        except Exception as exc:
             await msg.reply_text(
-                "⚠️ Kanal uchun taklif havolasini olib bo'lmadi.\n"
-                "Botga «Foydalanuvchilarni taklif qilish» huquqini bering va qayta yuboring."
+                f"⚠️ Zayafka havolasini yaratib bo'lmadi: {exc}\n\n"
+                f"@{context.bot.username} ga kanalda «Invite users via link» huquqini bering va qayta yuboring."
             )
             return CH_ADD
 
@@ -3183,6 +3306,7 @@ async def ch_add_receive(update, context):
             "title": chat.title or "",
             "username": chat.username or "",
             "link": link,
+            "join_request": join_request,
         })
         channels = get_required_channels()
     except Exception:
@@ -3191,7 +3315,12 @@ async def ch_add_receive(update, context):
         return ConversationHandler.END
 
     invalidate_subscription_caches()
-    await msg.reply_text(f"✅ «{chat.title}» kanali qo'shildi.", reply_markup=get_admin_menu_keyboard())
+    kind_text = "zayafka (qo'shilish so'rovi) havolasi bilan" if join_request else "ochiq havola bilan"
+    await msg.reply_text(
+        f"✅ «{chat.title}» kanali qo'shildi — {kind_text}.\n{link}",
+        reply_markup=get_admin_menu_keyboard(),
+        disable_web_page_preview=True,
+    )
     text, markup = _channels_view(channels)
     await msg.reply_text(text, reply_markup=markup, parse_mode="HTML")
     return ConversationHandler.END
@@ -3420,7 +3549,9 @@ def build_application():
     app.add_handler(CallbackQueryHandler(admin_broadcast_stop_callback, pattern="^stop_broadcast$"))
     app.add_handler(CallbackQueryHandler(admin_delete_bc_callback, pattern="^del_bc:"))
     app.add_handler(CallbackQueryHandler(handle_sub_check_callback, pattern="^sub_check:"))
+    app.add_handler(importlib.import_module("telegram.ext").ChatJoinRequestHandler(handle_join_request))
     app.add_handler(CallbackQueryHandler(admin_channel_delete_callback, pattern="^(ch_del:|ch_clean$)"))
+    app.add_handler(CallbackQueryHandler(admin_channels_zayafka_callback, pattern="^ch_zayafka$"))
 
     # Oxirgi handlerlar
     app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
@@ -3464,7 +3595,12 @@ def run_bot_forever():
             app = build_application()
             logger.info("Bot ishga tushdi...")
             set_health_state(bot="running", last_error="")
-            app.run_polling(bootstrap_retries=-1, error_callback=make_polling_error_callback(app))
+            app.run_polling(
+                bootstrap_retries=-1,
+                error_callback=make_polling_error_callback(app),
+                # chat_join_request — zayafkalarni olish uchun shart
+                allowed_updates=["message", "callback_query", "chat_join_request"],
+            )
             logger.warning("Polling to'xtadi. 5 soniyadan keyin qayta ishga tushadi.")
             set_health_state(bot="stopped")
         except Exception as exc:
