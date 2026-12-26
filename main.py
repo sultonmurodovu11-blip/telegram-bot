@@ -247,8 +247,65 @@ def run_channels_db(operation):
         raise
 
 
+_invalid_channel_docs = 0  # bazadagi tushunib bo'lmaydigan kanal yozuvlari soni
+
+
+def _normalize_channel(doc):
+    """Bazadagi kanal yozuvini yagona ko'rinishga keltiradi.
+    Eski versiyalar boshqa maydon nomlarini ishlatgan bo'lishi mumkin (channel_id, id, channel, url...)."""
+    raw_ref = doc.get("chat_id", doc.get("channel_id", doc.get("id", doc.get("channel"))))
+    username = str(doc.get("username") or doc.get("channel_username") or "").strip().lstrip("@")
+    if isinstance(raw_ref, str):
+        ref = raw_ref.strip()
+        if "t.me/" in ref and "/+" not in ref and "joinchat" not in ref:
+            ref = "@" + ref.rstrip("/").rsplit("/", 1)[-1]
+        if ref.startswith("@"):
+            username = username or ref[1:]
+            raw_ref = None
+        elif ref.lstrip("-").isdigit():
+            raw_ref = int(ref)
+        else:
+            raw_ref = None
+    if isinstance(raw_ref, bool) or not isinstance(raw_ref, int):
+        raw_ref = None
+    stored_link = str(doc.get("link") or doc.get("url") or doc.get("invite_link") or "").strip()
+    if not username and raw_ref is None and "t.me/" in stored_link and "/+" not in stored_link and "joinchat" not in stored_link:
+        username = stored_link.rstrip("/").rsplit("/", 1)[-1].lstrip("@")
+    chat_id = raw_ref if raw_ref is not None else (f"@{username}" if username else None)
+    link = stored_link or (f"https://t.me/{username}" if username else None)
+    if chat_id is None or not link:
+        return None
+    return {
+        "doc_id": str(doc.get("_id", "")),
+        "chat_id": chat_id,
+        "title": str(doc.get("title") or doc.get("name") or (f"@{username}" if username else chat_id)),
+        "username": username,
+        "link": str(link),
+    }
+
+
 def get_required_channels():
-    return run_channels_db(lambda col: list(col.find({}, {"_id": 0}).sort("added_at", 1)))
+    global _invalid_channel_docs
+    docs = run_channels_db(lambda col: list(col.find({})))
+    channels = []
+    invalid = 0
+    for doc in docs:
+        channel = _normalize_channel(doc)
+        if channel is None:
+            invalid += 1
+            logger.warning("Kanal yozuvini tushunib bo'lmadi, e'tiborga olinmadi: %r", doc)
+        else:
+            channels.append(channel)
+    _invalid_channel_docs = invalid
+    return channels
+
+
+def delete_invalid_channel_docs():
+    docs = run_channels_db(lambda col: list(col.find({})))
+    bad_ids = [doc["_id"] for doc in docs if _normalize_channel(doc) is None and "_id" in doc]
+    if bad_ids:
+        run_channels_db(lambda col: col.delete_many({"_id": {"$in": bad_ids}}))
+    return len(bad_ids)
 
 
 def save_required_channel(doc):
@@ -261,8 +318,14 @@ def save_required_channel(doc):
     )
 
 
-def delete_required_channel(chat_id):
-    run_channels_db(lambda col: col.delete_one({"chat_id": chat_id}))
+def delete_required_channel(doc_id):
+    """Kanal yozuvini MongoDB _id bo'yicha o'chiradi (eski formatdagi yozuvlar ham o'chadi)."""
+    key = doc_id
+    try:
+        key = importlib.import_module("bson").ObjectId(doc_id)
+    except Exception:
+        pass
+    run_channels_db(lambda col: col.delete_one({"_id": key}))
 
 
 def save_movie(code, data):
@@ -2857,19 +2920,26 @@ def _channels_view(channels):
     if channels:
         lines[0] += f" — {len(channels)} ta\n"
         for index, channel in enumerate(channels, start=1):
-            uname = f" (@{esc(channel['username'])})" if channel.get("username") else ""
+            show_uname = channel.get("username") and channel.get("title") != f"@{channel['username']}"
+            uname = f" (@{esc(channel['username'])})" if show_uname else ""
             lines.append(f"{index}. {esc(channel.get('title') or channel['chat_id'])}{uname}")
         lines.append("\nO'chirish uchun ❌ tugmasini bosing.")
     else:
         lines.append("\nHali kanal qo'shilmagan.")
+    if _invalid_channel_docs:
+        lines.append(
+            f"\n⚠️ Bazada {_invalid_channel_docs} ta eski/noto'g'ri yozuv bor — ular tekshirilmaydi."
+        )
 
     rows = [
         [InlineKeyboardButton(
             f"❌ {index}. {str(channel.get('title') or channel['chat_id'])[:30]}",
-            callback_data=f"ch_del:{channel['chat_id']}",
+            callback_data=f"ch_del:{channel.get('doc_id') or channel['chat_id']}",
         )]
         for index, channel in enumerate(channels, start=1)
     ]
+    if _invalid_channel_docs:
+        rows.append([InlineKeyboardButton("🧹 Noto'g'ri yozuvlarni o'chirish", callback_data="ch_clean")])
     rows.append([InlineKeyboardButton("➕ Kanal qo'shish", callback_data="ch_add")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -2894,15 +2964,19 @@ async def admin_channel_delete_callback(update, context):
         await query.answer()
         return
     try:
-        chat_id = int(query.data.split(":", 1)[1])
-        delete_required_channel(chat_id)
+        if query.data == "ch_clean":
+            removed = delete_invalid_channel_docs()
+            notice = f"🧹 {removed} ta noto'g'ri yozuv o'chirildi."
+        else:
+            delete_required_channel(query.data.split(":", 1)[1])
+            notice = "🗑 Kanal o'chirildi."
         channels = get_required_channels()
     except Exception:
         logger.exception("Kanalni o'chirishda xato")
         await query.answer("Xato yuz berdi.", show_alert=True)
         return
     _sub_cache.clear()
-    await query.answer("🗑 Kanal o'chirildi.")
+    await query.answer(notice)
     text, markup = _channels_view(channels)
     try:
         await query.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
@@ -3234,7 +3308,7 @@ def build_application():
     app.add_handler(CallbackQueryHandler(admin_broadcast_stop_callback, pattern="^stop_broadcast$"))
     app.add_handler(CallbackQueryHandler(admin_delete_bc_callback, pattern="^del_bc:"))
     app.add_handler(CallbackQueryHandler(handle_sub_check_callback, pattern="^sub_check:"))
-    app.add_handler(CallbackQueryHandler(admin_channel_delete_callback, pattern="^ch_del:"))
+    app.add_handler(CallbackQueryHandler(admin_channel_delete_callback, pattern="^(ch_del:|ch_clean$)"))
 
     # Oxirgi handlerlar
     app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
