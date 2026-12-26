@@ -825,19 +825,37 @@ def get_user_menu_keyboard():
     )
 
 
+# Admin menyusi tugmalari (matnlari handlerlarda ham ishlatiladi)
+ADM_ADD = "🎬 Kino qo'shish"
+ADM_EDIT = "✏️ Tahrirlash"
+ADM_DELETE = "🗑 Kino o'chirish"
+ADM_JILD = "📁 Jild yaratish"
+ADM_BROADCAST = "📢 Xabar yuborish"
+ADM_BC_DELETE = "🧹 Xabarni o'chirish"
+ADM_CHANNELS = "🔒 Majburiy kanallar"
+ADM_SERIES = "🎞 Seriallar"
+ADM_STAT = "📊 Statistika"
+ADM_TOP = "🏆 Top kinolar"
+ADM_HELP = "ℹ️ Yordam"
+ADMIN_BUTTONS = [
+    ADM_ADD, ADM_EDIT, ADM_DELETE, ADM_JILD, ADM_BROADCAST, ADM_BC_DELETE,
+    ADM_CHANNELS, ADM_SERIES, ADM_STAT, ADM_TOP, ADM_HELP,
+]
+
+
 def get_admin_menu_keyboard():
     return ReplyKeyboardMarkup(
         [
-            ["/edit", "/delete"],
-            ["/jild", "/seriallist"],
-            ["/foydalanuvchi 777", "/adminlik"],
-            ["/ochirish", "/stat"],
-            ["/top", "/sevimli"],
-            ["/kanallar", "/help"],
-            ["/cancel"],
+            [ADM_ADD, ADM_EDIT],
+            [ADM_DELETE, ADM_JILD],
+            [ADM_BROADCAST, ADM_BC_DELETE],
+            [ADM_CHANNELS, ADM_SERIES],
+            [ADM_STAT, ADM_TOP],
+            [ADM_HELP],
         ],
         resize_keyboard=True,
         one_time_keyboard=False,
+        input_field_placeholder="Bo'limni tanlang yoki video yuboring...",
     )
 
 
@@ -935,6 +953,8 @@ JILD_CODES, JILD_NAME = range(14, 16)
 BC_GET_TEXT, BC_GET_MEDIA, BC_ASK_BUTTON, BC_GET_URL, BC_GET_BTN_NAME, BC_CONFIRM = range(16, 22)
 # Majburiy obuna: kanal qo'shish
 CH_ADD = 22
+# Admin: kino o'chirish (kod so'rash)
+DEL_KOD = 23
 
 
 async def log_error(update: object, context):
@@ -956,9 +976,11 @@ async def start(update, context):
 
     if user_id in ADMIN_IDS:
         await update.message.reply_text(
-            "Salom Admin! Movie HD botiga xush kelibsiz!\n\n"
-            "Kino qo'shish uchun video yoki fayl yuboring.",
+            "👋 <b>Salom, Admin!</b>\n\n"
+            "Pastdagi menyudan kerakli bo'limni tanlang.\n"
+            "Kino qo'shish uchun video yoki faylni shu yerga yuboring.",
             reply_markup=get_admin_menu_keyboard(),
+            parse_mode="HTML",
         )
         return
 
@@ -1428,7 +1450,7 @@ async def admin_delete_menu(update, context):
     if not msgs:
         await update.message.reply_text(
             "📭 O'chiriladigan xabar yo'q.\n\n"
-            "Faqat /adminlik orqali yuborilgan xabarlar ko'rinadi.\n"
+            f"Faqat «{ADM_BROADCAST}» orqali yuborilgan xabarlar ko'rinadi.\n"
             "(Bot qayta ishga tushsa ro'yxat tozalanadi)",
             reply_markup=get_admin_menu_keyboard(),
         )
@@ -1525,26 +1547,18 @@ async def admin_help(update, context):
         return
 
     help_text = (
-        "🛠 <b>Admin buyruqlari</b>\n\n"
-        "<b>🎬 Kinolar</b>\n"
-        "• Video yoki fayl yuboring — kino qo'shiladi\n"
-        "• /edit — kino ma'lumotlarini tahrirlash\n"
-        "• /delete &lt;kod&gt; — kinoni o'chirish\n\n"
-        "<b>📁 Jild va seriallar</b>\n"
-        "• /jild — yangi jild yaratish\n"
-        "• /seriallist — serial diapazonlari\n\n"
-        "<b>🔒 Majburiy obuna</b>\n"
-        "• /kanallar — kanallar ro'yxati, qo'shish va o'chirish\n\n"
-        "<b>📊 Statistika</b>\n"
-        "• /stat — umumiy statistika\n"
-        "• /foydalanuvchi 777 — foydalanuvchilar soni\n"
-        "• /top [son] — eng ko'p ko'rilgan kinolar\n\n"
-        "<b>📢 Ommaviy xabar</b>\n"
-        "• /adminlik — matn, media, tugma qo'shib yuborish\n"
-        "• /ochirish — yuborilgan xabarning sizdagi nusxasini o'chirish\n\n"
-        "<b>⚙️ Boshqa</b>\n"
-        "• /sevimli — sevimlilar ro'yxati\n"
-        "• /cancel — joriy amalni bekor qilish"
+        "ℹ️ <b>Admin menyusi</b>\n\n"
+        f"<b>{ADM_ADD}</b> — video yoki fayl yuborasiz, bot kod, nom, sifat va tilni so'raydi\n"
+        f"<b>{ADM_EDIT}</b> — kino ma'lumotlarini o'zgartirish\n"
+        f"<b>{ADM_DELETE}</b> — kodini yuborib, tasdiqlab o'chirish\n"
+        f"<b>{ADM_JILD}</b> — bir nechta kinoni bitta kod ostida qismlar qilish\n"
+        f"<b>{ADM_SERIES}</b> — serial diapazonlari ro'yxati\n\n"
+        f"<b>{ADM_BROADCAST}</b> — barcha foydalanuvchilarga matn, rasm, video yuborish\n"
+        f"<b>{ADM_BC_DELETE}</b> — yuborilgan xabarning sizdagi nusxasini o'chirish\n\n"
+        f"<b>{ADM_CHANNELS}</b> — majburiy obuna kanallarini qo'shish va o'chirish\n"
+        f"<b>{ADM_STAT}</b> — foydalanuvchilar, kinolar va kanallar soni\n"
+        f"<b>{ADM_TOP}</b> — eng ko'p ko'rilgan 20 ta kino\n\n"
+        "Istalgan amalni to'xtatish: /cancel"
     )
 
     await update.message.reply_text(help_text, reply_markup=get_admin_menu_keyboard(), parse_mode="HTML")
@@ -1794,7 +1808,7 @@ async def get_vaqt(update, context):
 async def confirm_save(update, context):
     choice = update.message.text.strip()
     if choice == CONFIRM_CANCEL_TEXT:
-        await update.message.reply_text("❌ Bekor qilindi.", reply_markup=ReplyKeyboardRemove())
+        await update.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
         return ConversationHandler.END
     if choice != CONFIRM_SAVE_TEXT:
         await update.message.reply_text("Iltimos, tugmadan birini tanlang: ✅ Saqlash yoki ❌ Bekor qilish.")
@@ -1843,7 +1857,7 @@ async def finish_movie_save(update, context, folder_note=None):
         f"Davomiylik: {d['vaqt']}\n"
         f"{note_text}"
         f"Keyingi kino uchun yana video yoki fayl yuboring.",
-        reply_markup=ReplyKeyboardRemove(),
+        reply_markup=get_admin_menu_keyboard(),
     )
     return ConversationHandler.END
 
@@ -2055,8 +2069,8 @@ async def jild_get_name(update, context):
     codes = d.get("jild_codes", [])
     if not codes:
         await update.message.reply_text(
-            "Kodlar topilmadi. /jild buyrug'ini qayta ishga tushiring.",
-            reply_markup=ReplyKeyboardRemove(),
+            f"Kodlar topilmadi. «{ADM_JILD}» tugmasini qayta bosing.",
+            reply_markup=get_admin_menu_keyboard(),
         )
         return ConversationHandler.END
 
@@ -2076,7 +2090,7 @@ async def jild_get_name(update, context):
         f"Nomi: {folder_name}\n"
         f"Jilddagi kinolar: {len(folder_movies)} ta\n"
         f"Kodlar: {format_codes_for_text([movie['code'] for movie in folder_movies])}",
-        reply_markup=ReplyKeyboardRemove(),
+        reply_markup=get_admin_menu_keyboard(),
     )
     return ConversationHandler.END
 
@@ -2200,7 +2214,7 @@ async def delete_movie(update, context):
     if user_id not in ADMIN_IDS:
         return
     if not context.args:
-        await update.message.reply_text("Ishlatish: /delete <kod>")
+        await update.message.reply_text(f"Ishlatish: /delete 125 — yoki menyudagi «{ADM_DELETE}» tugmasi.")
         return
     code = context.args[0]
     try:
@@ -2219,6 +2233,81 @@ async def delete_movie(update, context):
         await reply_service_unavailable(update)
         return
     await update.message.reply_text(f"🗑️ {code} kodli kino o'chirildi.")
+
+
+async def admin_delete_start(update, context):
+    if update.message.from_user.id not in ADMIN_IDS:
+        return ConversationHandler.END
+    await update.message.reply_text(
+        "🗑 O'chiriladigan kino kodini yuboring:",
+        reply_markup=get_bc_cancel_keyboard(),
+    )
+    return DEL_KOD
+
+
+async def admin_delete_get_kod(update, context):
+    code = update.message.text.strip()
+    if code == "❌ Bekor qilish":
+        await update.message.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
+        return ConversationHandler.END
+    try:
+        data = get_movie(code)
+    except Exception:
+        logger.exception("O'chirish uchun kinoni qidirishda xato")
+        await reply_service_unavailable(update)
+        return ConversationHandler.END
+    if not data:
+        await update.message.reply_text(
+            f"❌ {code} kodli kino topilmadi. Boshqa kod yuboring yoki «❌ Bekor qilish» ni bosing:",
+            reply_markup=get_bc_cancel_keyboard(),
+        )
+        return DEL_KOD
+
+    await update.message.reply_text("Tasdiqlang 👇", reply_markup=get_admin_menu_keyboard())
+    await update.message.reply_text(
+        f"🎬 <b>{esc(data.get('nom', '-'))}</b>\n🆔 Kod: <code>{esc(code)}</code>\n\nShu kino o'chirilsinmi?",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Ha, o'chirish", callback_data=f"delm:yes:{code}"),
+            InlineKeyboardButton("❌ Yo'q", callback_data="delm:no:"),
+        ]]),
+        parse_mode="HTML",
+    )
+    return ConversationHandler.END
+
+
+async def admin_delete_movie_callback(update, context):
+    query = update.callback_query
+    await query.answer()
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    _, action, code = query.data.split(":", 2)
+    if action != "yes":
+        await query.message.edit_text("❌ O'chirish bekor qilindi.")
+        return
+    try:
+        delete_movie_db(code)
+    except Exception:
+        logger.exception("Kinoni o'chirishda xato yuz berdi")
+        await query.message.edit_text(SERVICE_UNAVAILABLE_TEXT)
+        return
+    await query.message.edit_text(f"🗑 {code} kodli kino o'chirildi.")
+
+
+async def admin_add_hint(update, context):
+    await update.message.reply_text(
+        "📤 Kino videosini yoki faylini shu yerga yuboring.\n\n"
+        "Bot ketma-ket kod, nom, sifat va tilni so'raydi.",
+        reply_markup=get_admin_menu_keyboard(),
+    )
+
+
+async def cancel_any(update, context):
+    """Hech qanday jarayon bo'lmaganda ham /cancel javob bersin."""
+    is_admin = update.effective_user.id in ADMIN_IDS
+    await update.message.reply_text(
+        "❌ Bekor qilindi.",
+        reply_markup=get_admin_menu_keyboard() if is_admin else get_user_menu_keyboard(),
+    )
 
 
 async def show_user_count(update, context):
@@ -2927,6 +3016,13 @@ def build_application():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_error_handler(log_error)
 
+    admin_filter = filters.User(user_id=ADMIN_IDS)
+    # Suhbat ichidagi matn: menyu tugmalari bu yerga tushmaydi (ular o'z handleriga ketadi)
+    admin_input = filters.TEXT & ~filters.COMMAND & ~filters.Text(ADMIN_BUTTONS) & admin_filter
+
+    def admin_button(text):
+        return filters.Text([text]) & admin_filter
+
     # Kino qo'shish conversation
     conv = ConversationHandler(
         entry_points=[
@@ -2934,15 +3030,15 @@ def build_application():
             MessageHandler(filters.Document.ALL & filters.User(user_id=ADMIN_IDS), handle_document),
         ],
         states={
-            KOD_VAQT: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), get_kod_vaqt)],
-            NOM:       [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), get_nom)],
-            SIFAT:     [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), get_sifat)],
-            TIL:       [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), get_til)],
-            VAQT:      [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), get_vaqt)],
-            CONFIRM:   [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), confirm_save)],
-            FOLDER_CHOICE: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), handle_folder_choice)],
-            FOLDER_CREATE: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), handle_folder_create)],
-            FOLDER_PICK:   [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), handle_folder_pick)],
+            KOD_VAQT: [MessageHandler(admin_input, get_kod_vaqt)],
+            NOM:       [MessageHandler(admin_input, get_nom)],
+            SIFAT:     [MessageHandler(admin_input, get_sifat)],
+            TIL:       [MessageHandler(admin_input, get_til)],
+            VAQT:      [MessageHandler(admin_input, get_vaqt)],
+            CONFIRM:   [MessageHandler(admin_input, confirm_save)],
+            FOLDER_CHOICE: [MessageHandler(admin_input, handle_folder_choice)],
+            FOLDER_CREATE: [MessageHandler(admin_input, handle_folder_create)],
+            FOLDER_PICK:   [MessageHandler(admin_input, handle_folder_pick)],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
         per_message=False,
@@ -2951,13 +3047,16 @@ def build_application():
 
     # Tahrirlash conversation
     edit_conv = ConversationHandler(
-        entry_points=[CommandHandler("edit", edit_start)],
+        entry_points=[
+            CommandHandler("edit", edit_start),
+            MessageHandler(admin_button(ADM_EDIT), edit_start),
+        ],
         states={
-            EDIT_KOD:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), edit_get_kod)],
-            EDIT_NOM:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), edit_get_nom)],
-            EDIT_SIFAT:[MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), edit_get_sifat)],
-            EDIT_TIL:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), edit_get_til)],
-            EDIT_VAQT: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), edit_get_vaqt)],
+            EDIT_KOD:  [MessageHandler(admin_input, edit_get_kod)],
+            EDIT_NOM:  [MessageHandler(admin_input, edit_get_nom)],
+            EDIT_SIFAT:[MessageHandler(admin_input, edit_get_sifat)],
+            EDIT_TIL:  [MessageHandler(admin_input, edit_get_til)],
+            EDIT_VAQT: [MessageHandler(admin_input, edit_get_vaqt)],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
         allow_reentry=True,
@@ -2965,10 +3064,13 @@ def build_application():
 
     # Jild conversation
     jild_conv = ConversationHandler(
-        entry_points=[CommandHandler("jild", jild_start)],
+        entry_points=[
+            CommandHandler("jild", jild_start),
+            MessageHandler(admin_button(ADM_JILD), jild_start),
+        ],
         states={
-            JILD_CODES: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), jild_get_codes)],
-            JILD_NAME:  [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), jild_get_name)],
+            JILD_CODES: [MessageHandler(admin_input, jild_get_codes)],
+            JILD_NAME:  [MessageHandler(admin_input, jild_get_name)],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
         allow_reentry=True,
@@ -2976,25 +3078,28 @@ def build_application():
 
     # Broadcast conversation
     broadcast_conv = ConversationHandler(
-        entry_points=[CommandHandler("adminlik", admin_broadcast_start)],
+        entry_points=[
+            CommandHandler("adminlik", admin_broadcast_start),
+            MessageHandler(admin_button(ADM_BROADCAST), admin_broadcast_start),
+        ],
         states={
             BC_GET_TEXT: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), bc_get_text),
+                MessageHandler(admin_input, bc_get_text),
             ],
             BC_GET_MEDIA: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), bc_get_media),
+                MessageHandler(admin_input, bc_get_media),
                 MessageHandler(filters.PHOTO & filters.User(user_id=ADMIN_IDS), bc_get_media),
                 MessageHandler(filters.ANIMATION & filters.User(user_id=ADMIN_IDS), bc_get_media),
                 MessageHandler(filters.VIDEO & filters.User(user_id=ADMIN_IDS), bc_get_media),
             ],
             BC_ASK_BUTTON: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), bc_ask_button),
+                MessageHandler(admin_input, bc_ask_button),
             ],
             BC_GET_URL: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), bc_get_url),
+                MessageHandler(admin_input, bc_get_url),
             ],
             BC_GET_BTN_NAME: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(user_id=ADMIN_IDS), bc_get_btn_name),
+                MessageHandler(admin_input, bc_get_btn_name),
             ],
             BC_CONFIRM: [
                 CallbackQueryHandler(bc_confirm_callback, pattern="^bc_"),
@@ -3012,11 +3117,18 @@ def build_application():
         ],
         states={
             CH_ADD: [
-                MessageHandler(
-                    filters.User(user_id=ADMIN_IDS) & ((filters.TEXT & ~filters.COMMAND) | filters.FORWARDED),
-                    ch_add_receive,
-                ),
+                MessageHandler(admin_input | (filters.FORWARDED & admin_filter), ch_add_receive),
             ],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+        allow_reentry=True,
+    )
+
+    # Kino o'chirish conversation (kod so'raydi, keyin tasdiqlatadi)
+    delete_conv = ConversationHandler(
+        entry_points=[MessageHandler(admin_button(ADM_DELETE), admin_delete_start)],
+        states={
+            DEL_KOD: [MessageHandler(admin_input, admin_delete_get_kod)],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
         allow_reentry=True,
@@ -3034,6 +3146,15 @@ def build_application():
     app.add_handler(CommandHandler("stat", admin_stat))
     app.add_handler(CommandHandler("ochirish", admin_delete_menu))
 
+    # Admin menyusi tugmalari (suhbat ichida bosilsa ham ishlaydi)
+    app.add_handler(MessageHandler(admin_button(ADM_ADD), admin_add_hint))
+    app.add_handler(MessageHandler(admin_button(ADM_BC_DELETE), admin_delete_menu))
+    app.add_handler(MessageHandler(admin_button(ADM_CHANNELS), admin_channels))
+    app.add_handler(MessageHandler(admin_button(ADM_SERIES), list_series_ranges))
+    app.add_handler(MessageHandler(admin_button(ADM_STAT), admin_stat))
+    app.add_handler(MessageHandler(admin_button(ADM_TOP), admin_top_movies))
+    app.add_handler(MessageHandler(admin_button(ADM_HELP), admin_help))
+
     # Conversation handlerlar
     # broadcast_conv birinchi turadi: aks holda ommaviy xabar uchun yuborilgan
     # video/GIF'ni kino qo'shish suhbati (conv) ilib oladi.
@@ -3043,10 +3164,13 @@ def build_application():
     app.add_handler(conv)
     app.add_handler(edit_conv)
     app.add_handler(jild_conv)
+    app.add_handler(delete_conv)
+    app.add_handler(CommandHandler("cancel", cancel_any))
 
     # Callback handlerlar
     app.add_handler(CallbackQueryHandler(handle_series_part_callback, pattern=f"^{SERIES_CALLBACK_PREFIX}"))
     app.add_handler(CallbackQueryHandler(handle_favorite_callback, pattern="^fav:"))
+    app.add_handler(CallbackQueryHandler(admin_delete_movie_callback, pattern="^delm:"))
     app.add_handler(CallbackQueryHandler(admin_broadcast_stop_callback, pattern="^stop_broadcast$"))
     app.add_handler(CallbackQueryHandler(admin_delete_bc_callback, pattern="^del_bc:"))
     app.add_handler(CallbackQueryHandler(handle_sub_check_callback, pattern="^sub_check:"))
