@@ -27,7 +27,7 @@ VERIFICATION_WAIT_SECONDS = 15
 # Yangi o'zgarishlarni faqat shu ID'lar ko'radi.
 # Bir nechta odam qo'shish mumkin: {6102256074, 123456789}
 # HAMMA UCHUN YOQISH: raqamni o'chiring, shunday qolsin ->  BETA_USER_IDS = {}
-BETA_USER_IDS = {6102256074}
+BETA_USER_IDS = {}
 
 
 def is_beta_user(user_id):
