@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import importlib
 import logging
 import os
+import re
 import time
 from typing import TYPE_CHECKING
 
@@ -20,6 +22,16 @@ INSTAGRAM_CHANNEL_URL = os.environ.get("INSTAGRAM_CHANNEL_URL", "").strip() or D
 
 VERIFICATION_BOT_URL = os.environ.get("VERIFICATION_BOT_URL", "https://t.me/gram_prbot?start=6102256074").strip()
 VERIFICATION_WAIT_SECONDS = 15
+
+# ===================== YANGI FUNKSIYALAR SINOVI =====================
+# Yangi o'zgarishlarni faqat shu ID'lar ko'radi.
+# Bir nechta odam qo'shish mumkin: {6102256074, 123456789}
+# HAMMA UCHUN YOQISH: raqamni o'chiring, shunday qolsin ->  BETA_USER_IDS = {}
+BETA_USER_IDS = {6102256074}
+
+
+def is_beta_user(user_id):
+    return not BETA_USER_IDS or user_id in BETA_USER_IDS
 
 logging.basicConfig(
     level=logging.INFO,
@@ -86,6 +98,7 @@ movies_col = None
 series_col = None
 folders_col = None
 users_col = None
+channels_col = None
 SERVICE_UNAVAILABLE_TEXT = "Serverda vaqtincha muammo bor. Keyinroq yana urinib ko'ring."
 DEFAULT_SIFAT = os.environ.get("DEFAULT_SIFAT", "720p").strip() or "720p"
 DEFAULT_TIL = os.environ.get("DEFAULT_TIL", "O'zbek").strip() or "O'zbek"
@@ -112,7 +125,7 @@ _admin_sent_messages = {}  # {ADMIN_ID: [{"msg_id": int, "chat_id": int, "previe
 
 
 def reset_db_connection():
-    global client, db, movies_col, series_col, folders_col, users_col
+    global client, db, movies_col, series_col, folders_col, users_col, channels_col
     if client is not None:
         try:
             client.close()
@@ -124,11 +137,12 @@ def reset_db_connection():
     series_col = None
     folders_col = None
     users_col = None
+    channels_col = None
     set_health_state(db="disconnected")
 
 
 def get_movies_col():
-    global client, db, movies_col, series_col, folders_col, users_col
+    global client, db, movies_col, series_col, folders_col, users_col, channels_col
     if movies_col is not None:
         return movies_col
     ensure_pymongo_imports()
@@ -148,6 +162,7 @@ def get_movies_col():
         series_col = db["series_groups"]
         folders_col = db["movie_folders"]
         users_col = db["users"]
+        channels_col = db["required_channels"]
         set_health_state(db="connected", last_error="")
         return movies_col
     except Exception as exc:
@@ -218,6 +233,42 @@ def run_folders_db(operation):
         reset_db_connection()
         set_health_state(db="error", last_error=f"MongoDB: {exc}")
         raise
+
+
+def get_channels_col():
+    global channels_col
+    if channels_col is not None:
+        return channels_col
+    get_movies_col()
+    return channels_col
+
+
+def run_channels_db(operation):
+    col = get_channels_col()
+    try:
+        return operation(col)
+    except PyMongoError as exc:
+        reset_db_connection()
+        set_health_state(db="error", last_error=f"MongoDB: {exc}")
+        raise
+
+
+def get_required_channels():
+    return run_channels_db(lambda col: list(col.find({}, {"_id": 0}).sort("added_at", 1)))
+
+
+def save_required_channel(doc):
+    run_channels_db(
+        lambda col: col.update_one(
+            {"chat_id": doc["chat_id"]},
+            {"$set": doc, "$setOnInsert": {"added_at": int(time.time())}},
+            upsert=True,
+        )
+    )
+
+
+def delete_required_channel(chat_id):
+    run_channels_db(lambda col: col.delete_one({"chat_id": chat_id}))
 
 
 def save_movie(code, data):
@@ -455,7 +506,7 @@ def get_latest_movies(limit=10):
 def search_movies_by_name(query):
     def operation(col):
         return list(col.find(
-            {"nom": {"$regex": query, "$options": "i"}},
+            {"nom": {"$regex": re.escape(query), "$options": "i"}},
             {"_id": 0, "code": 1, "nom": 1}
         ).limit(10))
     return run_db(operation)
@@ -542,7 +593,11 @@ def get_movie_reply_markup(code, user_id=None):
         fav_text = "❤️ Sevimlilardan chiqarish" if in_fav else "🤍 Sevimlilarga qo'shish"
         rows.append([InlineKeyboardButton(fav_text, callback_data=f"fav:{code}")])
     if INSTAGRAM_CHANNEL_URL:
-        rows.append([InlineKeyboardButton("Qolgan kino kodlarini ko'rish uchun bosing", url=INSTAGRAM_CHANNEL_URL)])
+        if user_id is not None and is_beta_user(user_id):
+            insta_text = "📲 Boshqa kino kodlari"
+        else:
+            insta_text = "Qolgan kino kodlarini ko'rish uchun bosing"
+        rows.append([InlineKeyboardButton(insta_text, url=INSTAGRAM_CHANNEL_URL)])
     if not rows:
         return None
     return InlineKeyboardMarkup(rows)
@@ -555,6 +610,45 @@ def build_movie_caption(code, data):
         f"🌐 Til: {data.get('til', '-')}\n"
         f"⏱️ Davomiylik: {data.get('vaqt', '-')}\n"
         f"🆔 Kod: {code}"
+    )
+
+
+# ===================== YANGI DIZAYN (faqat BETA_USER_IDS uchun) =====================
+
+def esc(value):
+    """Foydalanuvchi/baza matnini HTML xabar ichida xavfsiz ko'rsatish."""
+    return html.escape(str(value if value is not None else "-"))
+
+
+def build_movie_caption_v2(code, data):
+    return (
+        f"🎬 <b>{esc(data.get('nom', '-'))}</b>\n\n"
+        f"🎥 Sifat: {esc(data.get('sifat', '-'))}\n"
+        f"🌐 Til: {esc(data.get('til', '-'))}\n"
+        f"⏱ Davomiylik: {esc(data.get('vaqt', '-'))}\n"
+        f"🆔 Kod: <code>{esc(code)}</code>"
+    )
+
+
+def build_movie_list_keyboard(movies, limit=50):
+    """Kinolar ro'yxati — har biri bosiladigan tugma (kod yozish shart emas)."""
+    rows = []
+    for index, movie in enumerate(movies[:limit], start=1):
+        code = str(movie.get("code", ""))
+        callback_data = f"{SERIES_CALLBACK_PREFIX}{code}"
+        if not code or len(callback_data.encode("utf-8")) > 64:
+            continue
+        nom = str(movie.get("nom") or "-")
+        if len(nom) > 32:
+            nom = nom[:31] + "…"
+        rows.append([InlineKeyboardButton(f"{index}. {nom} · {code}", callback_data=callback_data)])
+    return InlineKeyboardMarkup(rows)
+
+
+def movie_not_found_text_v2(code):
+    return (
+        f"😕 <b>{esc(code)}</b> kodli kino topilmadi.\n\n"
+        "Kodni tekshirib qayta yuboring yoki 🔍 <b>Kino qidirish</b> orqali nomini yozing."
     )
 
 
@@ -597,16 +691,34 @@ def get_folder_parts_keyboard(movies):
 
 
 async def send_movie_to_chat(target_message, code, data, user_id=None):
-    caption = build_movie_caption(code, data)
+    if user_id is not None and is_beta_user(user_id):
+        caption = build_movie_caption_v2(code, data)
+        parse_mode = "HTML"
+    else:
+        caption = build_movie_caption(code, data)
+        parse_mode = None
     reply_markup = get_movie_reply_markup(code, user_id=user_id)
     file_id = data["file_id"]
     if data["type"] == "video":
-        await target_message.reply_video(video=file_id, caption=caption, reply_markup=reply_markup)
+        await target_message.reply_video(
+            video=file_id, caption=caption, reply_markup=reply_markup, parse_mode=parse_mode
+        )
     else:
-        await target_message.reply_document(document=file_id, caption=caption, reply_markup=reply_markup)
+        await target_message.reply_document(
+            document=file_id, caption=caption, reply_markup=reply_markup, parse_mode=parse_mode
+        )
 
 
-async def send_series_parts_prompt(target_message, series_data, movies):
+async def send_series_parts_prompt(target_message, series_data, movies, beta=False):
+    if beta:
+        await target_message.reply_text(
+            f"🎞 <b>{esc(series_data['title'])}</b>\n"
+            f"📚 {len(movies)} ta qism  ·  kodlar {series_data['start_code_num']}–{series_data['end_code_num']}\n\n"
+            "Qismni tanlang 👇",
+            reply_markup=get_series_parts_keyboard(series_data, movies),
+            parse_mode="HTML",
+        )
+        return
     await target_message.reply_text(
         f"🎞️ {series_data['title']}\n"
         f"🧾 Kodlar oralig'i: {series_data['start_code_num']} - {series_data['end_code_num']}\n"
@@ -615,7 +727,16 @@ async def send_series_parts_prompt(target_message, series_data, movies):
     )
 
 
-async def send_folder_parts_prompt(target_message, folder_data, movies):
+async def send_folder_parts_prompt(target_message, folder_data, movies, beta=False):
+    if beta:
+        await target_message.reply_text(
+            f"🎞 <b>{esc(folder_data['name'])}</b>\n"
+            f"📚 {len(movies)} ta qism\n\n"
+            "Qismni tanlang 👇",
+            reply_markup=get_folder_parts_keyboard(movies),
+            parse_mode="HTML",
+        )
+        return
     await target_message.reply_text(
         f"🎞️ {folder_data['name']}\n"
         f"📚 Qismlar soni: {len(movies)}\n"
@@ -735,7 +856,7 @@ def get_kod_suggestion_keyboard(next_code):
     )
 
 
-def get_user_menu_keyboard():
+def get_user_menu_keyboard(beta=False):
     return ReplyKeyboardMarkup(
         [
             ["🔍 Kino qidirish", "🎬 Yangi filmlar"],
@@ -744,18 +865,20 @@ def get_user_menu_keyboard():
         ],
         resize_keyboard=True,
         one_time_keyboard=False,
+        input_field_placeholder="Kino kodini yozing..." if beta else None,
     )
 
 
 def get_admin_menu_keyboard():
     return ReplyKeyboardMarkup(
         [
-            ["/edit", "/delete <kod>"],
+            ["/edit", "/delete"],
             ["/jild", "/seriallist"],
             ["/foydalanuvchi 777", "/adminlik"],
             ["/ochirish", "/stat"],
             ["/top", "/sevimli"],
-            ["/help"],
+            ["/kanallar", "/help"],
+            ["/cancel"],
         ],
         resize_keyboard=True,
         one_time_keyboard=False,
@@ -854,6 +977,8 @@ EDIT_KOD, EDIT_NOM, EDIT_SIFAT, EDIT_TIL, EDIT_VAQT = range(9, 14)
 JILD_CODES, JILD_NAME = range(14, 16)
 # Broadcast states
 BC_GET_TEXT, BC_GET_MEDIA, BC_ASK_BUTTON, BC_GET_URL, BC_GET_BTN_NAME, BC_CONFIRM = range(16, 22)
+# Majburiy obuna: kanal qo'shish
+CH_ADD = 22
 
 
 async def log_error(update: object, context):
@@ -878,6 +1003,20 @@ async def start(update, context):
             "Salom Admin! Movie HD botiga xush kelibsiz!\n\n"
             "Kino qo'shish uchun video yoki fayl yuboring.",
             reply_markup=get_admin_menu_keyboard(),
+        )
+        return
+
+    if is_beta_user(user_id):
+        first_name = update.message.from_user.first_name or "do'stim"
+        await update.message.reply_text(
+            f"🎬 <b>Movie HD</b> botiga xush kelibsiz, {esc(first_name)}!\n\n"
+            "Kino olish juda oson:\n"
+            "1️⃣ Kino kodini yuboring — masalan <code>125</code>\n"
+            "2️⃣ Yoki 🔍 <b>Kino qidirish</b> orqali nomini yozing\n\n"
+            f"📲 Yangi kodlar: <a href=\"{esc(INSTAGRAM_CHANNEL_URL)}\">Instagram sahifamiz</a>",
+            reply_markup=get_user_menu_keyboard(beta=True),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
         )
         return
 
@@ -1085,61 +1224,60 @@ async def bc_get_btn_name(update, context):
     return await _bc_show_preview(update, context)
 
 
+BC_PARSE_MODE = "Markdown"
+
+
+def _is_markdown_error(exc):
+    # Telegram: "Can't parse entities: ..." — yopilmagan _ * ` [ belgilari
+    return "parse entities" in str(exc).lower()
+
+
+def _build_bc_user_markup(d):
+    if d.get("bc_url") and d.get("bc_btn_name"):
+        return InlineKeyboardMarkup([[InlineKeyboardButton(d["bc_btn_name"], url=d["bc_url"])]])
+    return None
+
+
 async def _bc_show_preview(update, context):
     d = context.user_data
     bc_text = d.get("bc_text", "")
-    bc_url = d.get("bc_url")
-    bc_btn_name = d.get("bc_btn_name")
     bc_media = d.get("bc_media")
     bc_media_type = d.get("bc_media_type")
+    user_markup = _build_bc_user_markup(d)
+    chat_id = update.effective_chat.id
 
-    user_markup = None
-    if bc_url and bc_btn_name:
-        user_markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton(bc_btn_name, url=bc_url)]
-        ])
+    await update.message.reply_text(
+        "👁 Foydalanuvchilar quyidagi xabarni oladi:",
+        reply_markup=ReplyKeyboardRemove(),
+    )
 
-    if bc_media and bc_media_type:
+    # Ko'rinish — foydalanuvchilarga boradigan xabarning aynan o'zi.
+    d["bc_parse_mode"] = BC_PARSE_MODE
+    try:
         try:
-            if bc_media_type == "photo":
-                await update.message.reply_photo(
-                    photo=bc_media,
-                    caption=f"👁 Ko'rinishi (preview):\n\n{bc_text}",
-                    reply_markup=user_markup,
-                    parse_mode="Markdown",
-                )
-            elif bc_media_type == "animation":
-                await update.message.reply_animation(
-                    animation=bc_media,
-                    caption=f"👁 Ko'rinishi (preview):\n\n{bc_text}",
-                    reply_markup=user_markup,
-                    parse_mode="Markdown",
-                )
-            elif bc_media_type == "video":
-                await update.message.reply_video(
-                    video=bc_media,
-                    caption=f"👁 Ko'rinishi (preview):\n\n{bc_text}",
-                    reply_markup=user_markup,
-                    parse_mode="Markdown",
-                )
-        except Exception:
-            logger.exception("Preview media yuborishda xato")
-            await update.message.reply_text(
-                f"👁 Ko'rinishi (media preview xato):\n\n{bc_text}",
-                reply_markup=user_markup,
-                parse_mode="Markdown",
+            await _send_bc_message_to_user(
+                context.bot, chat_id, bc_text, bc_media, bc_media_type, user_markup, BC_PARSE_MODE
             )
-    else:
-        preview_header = "👁 Ko'rinishi:\n─────────────────\n"
-        preview_footer = "\n─────────────────"
-        if bc_url and bc_btn_name:
-            preview_footer += f"\n[ {bc_btn_name} ]"
-        preview_footer += "\n─────────────────\n\nYuborishni tasdiqlaysizmi?"
+        except Exception as exc:
+            if not _is_markdown_error(exc):
+                raise
+            d["bc_parse_mode"] = None
+            await _send_bc_message_to_user(
+                context.bot, chat_id, bc_text, bc_media, bc_media_type, user_markup, None
+            )
+            await update.message.reply_text(
+                "⚠️ Matnda formatlash xatosi bor (masalan, yopilmagan _ yoki * belgisi).\n"
+                "Xabar formatlashsiz — yuqoridagi ko'rinishda yuboriladi.\n"
+                "Tuzatmoqchi bo'lsangiz ✏️ Qayta tugmasini bosing."
+            )
+    except Exception as exc:
+        logger.exception("Broadcast ko'rinishini yuborishda xato")
         await update.message.reply_text(
-            preview_header + bc_text + preview_footer,
-            reply_markup=ReplyKeyboardRemove(),
-            parse_mode="Markdown",
+            f"⚠️ Xabarni yuborib bo'lmadi: {exc}\n\n"
+            "Matnni qayta yuboring yoki /cancel bosing:",
+            reply_markup=get_bc_cancel_keyboard(),
         )
+        return BC_GET_TEXT
 
     confirm_markup = InlineKeyboardMarkup([
         [
@@ -1148,43 +1286,30 @@ async def _bc_show_preview(update, context):
             InlineKeyboardButton("❌ Bekor", callback_data="bc_cancel"),
         ]
     ])
-    await update.message.reply_text("Tanlov:", reply_markup=confirm_markup)
+    await update.message.reply_text("Yuborishni tasdiqlaysizmi?", reply_markup=confirm_markup)
     return BC_CONFIRM
 
 
-async def _send_bc_message_to_user(bot, uid, bc_text, bc_media, bc_media_type, user_markup):
-    if bc_media and bc_media_type:
-        if bc_media_type == "photo":
-            await bot.send_photo(
-                chat_id=uid,
-                photo=bc_media,
-                caption=bc_text,
-                reply_markup=user_markup,
-                parse_mode="Markdown",
-            )
-        elif bc_media_type == "animation":
-            await bot.send_animation(
-                chat_id=uid,
-                animation=bc_media,
-                caption=bc_text,
-                reply_markup=user_markup,
-                parse_mode="Markdown",
-            )
-        elif bc_media_type == "video":
-            await bot.send_video(
-                chat_id=uid,
-                video=bc_media,
-                caption=bc_text,
-                reply_markup=user_markup,
-                parse_mode="Markdown",
-            )
-    else:
-        await bot.send_message(
-            chat_id=uid,
-            text=bc_text,
-            reply_markup=user_markup,
-            parse_mode="Markdown",
+async def _send_bc_message_to_user(bot, uid, bc_text, bc_media, bc_media_type, user_markup, parse_mode=BC_PARSE_MODE):
+    if bc_media and bc_media_type == "photo":
+        return await bot.send_photo(
+            chat_id=uid, photo=bc_media, caption=bc_text,
+            reply_markup=user_markup, parse_mode=parse_mode,
         )
+    if bc_media and bc_media_type == "animation":
+        return await bot.send_animation(
+            chat_id=uid, animation=bc_media, caption=bc_text,
+            reply_markup=user_markup, parse_mode=parse_mode,
+        )
+    if bc_media and bc_media_type == "video":
+        return await bot.send_video(
+            chat_id=uid, video=bc_media, caption=bc_text,
+            reply_markup=user_markup, parse_mode=parse_mode,
+        )
+    return await bot.send_message(
+        chat_id=uid, text=bc_text,
+        reply_markup=user_markup, parse_mode=parse_mode,
+    )
 
 
 async def bc_confirm_callback(update, context):
@@ -1215,16 +1340,10 @@ async def bc_confirm_callback(update, context):
 
         d = context.user_data
         bc_text = d.get("bc_text", "")
-        bc_url = d.get("bc_url")
-        bc_btn_name = d.get("bc_btn_name")
         bc_media = d.get("bc_media")
         bc_media_type = d.get("bc_media_type")
-
-        user_markup = None
-        if bc_url and bc_btn_name:
-            user_markup = InlineKeyboardMarkup([
-                [InlineKeyboardButton(bc_btn_name, url=bc_url)]
-            ])
+        parse_mode = d.get("bc_parse_mode", BC_PARSE_MODE)
+        user_markup = _build_bc_user_markup(d)
 
         try:
             user_ids = get_all_user_ids()
@@ -1245,45 +1364,9 @@ async def bc_confirm_callback(update, context):
         chat_id = update.effective_chat.id
 
         try:
-            if bc_media and bc_media_type:
-                if bc_media_type == "photo":
-                    preview_msg = await context.bot.send_photo(
-                        chat_id=chat_id,
-                        photo=bc_media,
-                        caption=bc_text,
-                        reply_markup=user_markup,
-                        parse_mode="Markdown",
-                    )
-                elif bc_media_type == "animation":
-                    preview_msg = await context.bot.send_animation(
-                        chat_id=chat_id,
-                        animation=bc_media,
-                        caption=bc_text,
-                        reply_markup=user_markup,
-                        parse_mode="Markdown",
-                    )
-                elif bc_media_type == "video":
-                    preview_msg = await context.bot.send_video(
-                        chat_id=chat_id,
-                        video=bc_media,
-                        caption=bc_text,
-                        reply_markup=user_markup,
-                        parse_mode="Markdown",
-                    )
-                else:
-                    preview_msg = await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=bc_text,
-                        reply_markup=user_markup,
-                        parse_mode="Markdown",
-                    )
-            else:
-                preview_msg = await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=bc_text,
-                    reply_markup=user_markup,
-                    parse_mode="Markdown",
-                )
+            preview_msg = await _send_bc_message_to_user(
+                context.bot, chat_id, bc_text, bc_media, bc_media_type, user_markup, parse_mode
+            )
 
             if ADMIN_ID not in _admin_sent_messages:
                 _admin_sent_messages[ADMIN_ID] = []
@@ -1322,7 +1405,7 @@ async def bc_confirm_callback(update, context):
                     break
                 try:
                     await _send_bc_message_to_user(
-                        bot, int(uid), bc_text, bc_media, bc_media_type, user_markup
+                        bot, int(uid), bc_text, bc_media, bc_media_type, user_markup, parse_mode
                     )
                     sent += 1
                 except Exception as e:
@@ -1494,29 +1577,29 @@ async def admin_help(update, context):
         return
 
     help_text = (
-        "Admin buyruqlari:\n\n"
-        "Kino qo'shish:\n"
-        "  Video yoki fayl yuboring — kod, nom, sifat, til so'raladi\n\n"
-        "Tahrirlash:\n"
-        "  /edit — kino ma'lumotlarini yangilash\n\n"
-        "O'chirish:\n"
-        "  /delete <kod> — kinoni bazadan o'chirish\n\n"
-        "Jildlar:\n"
-        "  /jild — yangi jild yaratish\n\n"
-        "Seriallar:\n"
-        "  /seriallist — barcha serial diapazonlarini ko'rish\n\n"
-        "Statistika:\n"
-        "  /foydalanuvchi 777 — foydalanuvchilar soni\n"
-        "  /stat — bot statistikasi\n"
-        "  /top — eng ko'p ko'rilgan 20 ta kino\n\n"
-        "Ommaviy xabar:\n"
-        "  /adminlik — matn, media (rasm/GIF/video), tugma qo'shish, yuborish\n"
-        "  /ochirish — yuborilgan xabarlarni o'chirish\n\n"
-        "Sevimlilar:\n"
-        "  /sevimli — o'z sevimlilar ro'yxatini ko'rish"
+        "🛠 <b>Admin buyruqlari</b>\n\n"
+        "<b>🎬 Kinolar</b>\n"
+        "• Video yoki fayl yuboring — kino qo'shiladi\n"
+        "• /edit — kino ma'lumotlarini tahrirlash\n"
+        "• /delete &lt;kod&gt; — kinoni o'chirish\n\n"
+        "<b>📁 Jild va seriallar</b>\n"
+        "• /jild — yangi jild yaratish\n"
+        "• /seriallist — serial diapazonlari\n\n"
+        "<b>🔒 Majburiy obuna</b>\n"
+        "• /kanallar — kanallar ro'yxati, qo'shish va o'chirish\n\n"
+        "<b>📊 Statistika</b>\n"
+        "• /stat — umumiy statistika\n"
+        "• /foydalanuvchi 777 — foydalanuvchilar soni\n"
+        "• /top [son] — eng ko'p ko'rilgan kinolar\n\n"
+        "<b>📢 Ommaviy xabar</b>\n"
+        "• /adminlik — matn, media, tugma qo'shib yuborish\n"
+        "• /ochirish — yuborilgan xabarning sizdagi nusxasini o'chirish\n\n"
+        "<b>⚙️ Boshqa</b>\n"
+        "• /sevimli — sevimlilar ro'yxati\n"
+        "• /cancel — joriy amalni bekor qilish"
     )
 
-    await update.message.reply_text(help_text, reply_markup=get_admin_menu_keyboard())
+    await update.message.reply_text(help_text, reply_markup=get_admin_menu_keyboard(), parse_mode="HTML")
 
 
 async def admin_stat(update, context):
@@ -1536,14 +1619,21 @@ async def admin_stat(update, context):
         await reply_service_unavailable(update)
         return
 
+    try:
+        total_channels = len(get_required_channels())
+    except Exception:
+        total_channels = "?"
+
     await update.message.reply_text(
-        f"Bot statistikasi:\n\n"
-        f"Foydalanuvchilar: {total_users} ta\n"
-        f"Kinolar: {total_movies} ta\n"
-        f"Jildlar: {total_folders} ta\n"
-        f"Serial diapazonlari: {total_series} ta\n"
-        f"Oxirgi kiritilgan kod: {last_code}\n"
-        f"Keyingi tavsiya kod: {next_code}"
+        f"📊 <b>Bot statistikasi</b>\n\n"
+        f"👥 Foydalanuvchilar: <b>{total_users}</b>\n"
+        f"🎬 Kinolar: <b>{total_movies}</b>\n"
+        f"📁 Jildlar: <b>{total_folders}</b>\n"
+        f"🎞 Serial diapazonlari: <b>{total_series}</b>\n"
+        f"🔒 Majburiy kanallar: <b>{total_channels}</b>\n\n"
+        f"🆔 Oxirgi kod: <code>{esc(last_code)}</code>\n"
+        f"➡️ Keyingi tavsiya: <code>{esc(next_code)}</code>",
+        parse_mode="HTML",
     )
 
 
@@ -2236,19 +2326,13 @@ async def handle_series_part_callback(update, context):
     code = query.data[len(SERIES_CALLBACK_PREFIX):]
     user_id = update.effective_user.id if update.effective_user else None
 
-    try:
-        data = get_movie(code)
-    except Exception:
-        logger.exception("Qism bo'yicha kinoni olishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return
+    if user_id is not None:
+        missing = await get_unsubscribed_channels(context.bot, user_id)
+        if missing:
+            await send_subscription_prompt(query.message, missing, code, kind="m")
+            return
 
-    if not data:
-        await query.message.reply_text(f"❌ {code} kodli kino topilmadi.")
-        return
-
-    increment_view_count(code)
-    await send_movie_to_chat(query.message, code, data, user_id=user_id)
+    await deliver_movie(update, query.message, code, user_id)
 
 
 async def handle_favorite_callback(update, context):
@@ -2327,6 +2411,23 @@ async def show_favorites(update, context):
         return
 
     code_to_nom = {m["code"]: m.get("nom", "-") for m in movies_info}
+
+    if is_beta_user(user_id):
+        fav_movies = [{"code": c, "nom": code_to_nom[c]} for c in fav_codes if c in code_to_nom]
+        if not fav_movies:
+            await update.message.reply_text(
+                "❤️ Sevimlilar ro'yxatingiz hali bo'sh.\n\n"
+                "Kino ostidagi 🤍 tugmasini bosib qo'shing."
+            )
+            return
+        extra = f"\n<i>Birinchi 50 tasi ko'rsatildi.</i>" if len(fav_movies) > 50 else ""
+        await update.message.reply_text(
+            f"❤️ <b>Sevimlilar</b> — {len(fav_movies)} ta kino{extra}\n\nKinoni tanlang 👇",
+            reply_markup=build_movie_list_keyboard(fav_movies),
+            parse_mode="HTML",
+        )
+        return
+
     lines = [f"❤️ Sevimli kinolaringiz ({len(fav_codes)} ta):\n"]
     for i, code in enumerate(fav_codes, start=1):
         nom = code_to_nom.get(code, "Noma'lum")
@@ -2360,6 +2461,20 @@ async def handle_profil(update, context):
         date_str = "Noma'lum"
 
     username = f"@{user.username}" if user.username else "Yo'q"
+
+    if is_beta_user(user.id):
+        fav_count = len(get_favorites(user.id))
+        await update.message.reply_text(
+            f"👤 <b>Profil</b>\n\n"
+            f"📛 Ism: {esc(name.strip() or '-')}\n"
+            f"🔗 Username: {esc(username)}\n"
+            f"🆔 ID: <code>{user.id}</code>\n"
+            f"❤️ Sevimlilar: {fav_count} ta\n"
+            f"📅 Botga qo'shilgan: {esc(date_str)}",
+            parse_mode="HTML",
+        )
+        return
+
     await update.message.reply_text(
         f"👤 Profil\n\n"
         f"Ism: {name}\n"
@@ -2378,6 +2493,14 @@ async def handle_yangi_filmlar(update, context):
 
     if not movies:
         await update.message.reply_text("Hali kinolar yo'q.")
+        return
+
+    if is_beta_user(update.effective_user.id):
+        await update.message.reply_text(
+            "🆕 <b>Yangi qo'shilgan kinolar</b>\n\nKo'rish uchun kinoni tanlang 👇",
+            reply_markup=build_movie_list_keyboard(movies),
+            parse_mode="HTML",
+        )
         return
 
     lines = ["🎬 Oxirgi 10 ta kino:\n"]
@@ -2425,6 +2548,21 @@ async def handle_kino_search(update, context, query):
         movies = search_movies_by_name(query)
     except Exception:
         await reply_service_unavailable(update)
+        return
+
+    if is_beta_user(update.effective_user.id):
+        if not movies:
+            await update.message.reply_text(
+                f"😕 «{esc(query)}» bo'yicha hech narsa topilmadi.\n\n"
+                "Boshqacha yozib ko'ring yoki kino kodini yuboring.",
+                parse_mode="HTML",
+            )
+            return
+        await update.message.reply_text(
+            f"🔍 «<b>{esc(query)}</b>» bo'yicha {len(movies)} ta natija\n\nKinoni tanlang 👇",
+            reply_markup=build_movie_list_keyboard(movies),
+            parse_mode="HTML",
+        )
         return
 
     if not movies:
@@ -2508,6 +2646,329 @@ async def admin_top_movies(update, context):
             await update.message.reply_text(chunk)
 
 
+# ===================== MAJBURIY OBUNA =====================
+# Hozircha faqat is_beta_user() bo'lgan foydalanuvchilar uchun ishlaydi.
+# Bot har bir kanalda ADMIN bo'lishi shart — aks holda a'zolikni tekshira olmaydi.
+
+SUB_OK_STATUSES = {"creator", "administrator", "member"}
+SUB_CACHE_SECONDS = 300  # obuna tasdiqlangach 5 daqiqa qayta tekshirilmaydi
+_sub_cache = {}  # {user_id: oxirgi muvaffaqiyatli tekshiruv vaqti}
+
+
+async def get_unsubscribed_channels(bot, user_id):
+    """Foydalanuvchi obuna bo'lmagan majburiy kanallar ro'yxati."""
+    if not is_beta_user(user_id):
+        return []
+    checked_at = _sub_cache.get(user_id)
+    if checked_at and time.time() - checked_at < SUB_CACHE_SECONDS:
+        return []
+    try:
+        channels = get_required_channels()
+    except Exception:
+        logger.exception("Majburiy kanallarni olishda xato")
+        return []  # baza ishlamasa foydalanuvchini bloklamaymiz
+
+    missing = []
+    for channel in channels:
+        try:
+            member = await bot.get_chat_member(channel["chat_id"], user_id)
+        except Exception as exc:
+            # Bot kanaldan chiqarilgan bo'lsa — bu kanal tufayli foydalanuvchini to'xtatmaymiz
+            logger.warning("Obunani tekshirib bo'lmadi (kanal=%s): %s", channel.get("chat_id"), exc)
+            continue
+        status = str(member.status)
+        if status in SUB_OK_STATUSES or (status == "restricted" and getattr(member, "is_member", False)):
+            continue
+        missing.append(channel)
+
+    if not missing:
+        _sub_cache[user_id] = time.time()
+    return missing
+
+
+def get_subscription_keyboard(channels, kind, code):
+    rows = [
+        [InlineKeyboardButton(f"📢 {channel.get('title') or 'Kanal'}", url=channel["link"])]
+        for channel in channels
+        if channel.get("link")
+    ]
+    callback_data = f"sub_check:{kind}:{code}"
+    if len(callback_data.encode("utf-8")) > 64:
+        callback_data = f"sub_check:{kind}:"
+    rows.append([InlineKeyboardButton("✅ Obuna bo'ldim — tekshirish", callback_data=callback_data)])
+    return InlineKeyboardMarkup(rows)
+
+
+async def send_subscription_prompt(target_message, channels, code, kind):
+    await target_message.reply_text(
+        "🔒 <b>Kinoni olish uchun kanallarimizga obuna bo'ling</b>\n\n"
+        "Quyidagi kanallarga obuna bo'lib, so'ng «✅ Obuna bo'ldim» tugmasini bosing 👇",
+        reply_markup=get_subscription_keyboard(channels, kind, code),
+        parse_mode="HTML",
+    )
+
+
+async def deliver_movie(update, target_message, code, user_id):
+    """Bitta kinoni yuborish (kod aniq kino kodi bo'lganda)."""
+    try:
+        data = get_movie(code)
+    except Exception:
+        logger.exception("Kinoni olishda xato yuz berdi")
+        await reply_service_unavailable(update)
+        return
+
+    if not data:
+        if is_beta_user(user_id):
+            await target_message.reply_text(movie_not_found_text_v2(code), parse_mode="HTML")
+        else:
+            await target_message.reply_text(f"❌ {code} kodli kino topilmadi.")
+        return
+
+    increment_view_count(code)
+    await send_movie_to_chat(target_message, code, data, user_id=user_id)
+
+
+async def deliver_code(update, target_message, code, user_id):
+    """Foydalanuvchi yozgan kod: jild -> serial -> oddiy kino tartibida qidiriladi."""
+    beta = is_beta_user(user_id)
+    try:
+        folder_data = get_folder_by_code(code)
+    except Exception:
+        logger.exception("Kino jildini qidirishda xato yuz berdi")
+        await reply_service_unavailable(update)
+        return
+
+    if folder_data is not None:
+        try:
+            folder_movies = get_movies_for_folder(folder_data["name"])
+        except Exception:
+            logger.exception("Jilddagi kinolarni olishda xato yuz berdi")
+            await reply_service_unavailable(update)
+            return
+        if folder_movies:
+            await send_folder_parts_prompt(target_message, folder_data, folder_movies, beta=beta)
+            return
+
+    try:
+        series_data = get_series_range_by_code(code)
+    except Exception:
+        logger.exception("Kinoni qidirishda xato yuz berdi")
+        await reply_service_unavailable(update)
+        return
+
+    if series_data is not None:
+        try:
+            movies = get_movies_in_range(series_data["start_code_num"], series_data["end_code_num"])
+        except Exception:
+            logger.exception("Qismlar guruhidagi kinolarni olishda xato yuz berdi")
+            await reply_service_unavailable(update)
+            return
+        if movies:
+            await send_series_parts_prompt(target_message, series_data, movies, beta=beta)
+            return
+
+    await deliver_movie(update, target_message, code, user_id)
+
+
+async def handle_sub_check_callback(update, context):
+    remember_user(update)
+    query = update.callback_query
+    if query is None or query.message is None:
+        return
+    user_id = update.effective_user.id
+    parts = query.data.split(":", 2)
+    kind = parts[1] if len(parts) > 1 else "c"
+    code = parts[2] if len(parts) > 2 else ""
+
+    _sub_cache.pop(user_id, None)
+    missing = await get_unsubscribed_channels(context.bot, user_id)
+    if missing:
+        await query.answer("❗ Hali barcha kanallarga obuna bo'lmagansiz.", show_alert=True)
+        try:
+            await query.message.edit_reply_markup(get_subscription_keyboard(missing, kind, code))
+        except Exception:
+            pass  # tugmalar o'zgarmagan bo'lsa Telegram xato beradi — muhim emas
+        return
+
+    await query.answer("✅ Obuna tasdiqlandi!")
+    try:
+        await query.message.edit_text("✅ Obuna tasdiqlandi! Rahmat.")
+    except Exception:
+        pass
+
+    if not code:
+        await query.message.reply_text("Endi kino kodini qayta yuboring.")
+        return
+    if kind == "m":
+        await deliver_movie(update, query.message, code, user_id)
+    else:
+        await deliver_code(update, query.message, code, user_id)
+
+
+# ---------- Admin: kanallarni boshqarish ----------
+
+def _channels_view(channels):
+    lines = ["🔒 <b>Majburiy obuna kanallari</b>"]
+    if channels:
+        lines[0] += f" — {len(channels)} ta\n"
+        for index, channel in enumerate(channels, start=1):
+            uname = f" (@{esc(channel['username'])})" if channel.get("username") else ""
+            lines.append(f"{index}. {esc(channel.get('title') or channel['chat_id'])}{uname}")
+        lines.append("\nO'chirish uchun ❌ tugmasini bosing.")
+    else:
+        lines.append("\nHali kanal qo'shilmagan.")
+    if BETA_USER_IDS:
+        lines.append("\nℹ️ Hozircha tekshiruv faqat BETA_USER_IDS dagi foydalanuvchilarga ishlaydi.")
+
+    rows = [
+        [InlineKeyboardButton(
+            f"❌ {index}. {str(channel.get('title') or channel['chat_id'])[:30]}",
+            callback_data=f"ch_del:{channel['chat_id']}",
+        )]
+        for index, channel in enumerate(channels, start=1)
+    ]
+    rows.append([InlineKeyboardButton("➕ Kanal qo'shish", callback_data="ch_add")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def admin_channels(update, context):
+    remember_user(update)
+    if update.message.from_user.id != ADMIN_ID:
+        return
+    try:
+        channels = get_required_channels()
+    except Exception:
+        logger.exception("Kanallar ro'yxatini olishda xato")
+        await reply_service_unavailable(update)
+        return
+    text, markup = _channels_view(channels)
+    await update.message.reply_text(text, reply_markup=markup, parse_mode="HTML")
+
+
+async def admin_channel_delete_callback(update, context):
+    query = update.callback_query
+    if update.effective_user.id != ADMIN_ID:
+        await query.answer()
+        return
+    try:
+        chat_id = int(query.data.split(":", 1)[1])
+        delete_required_channel(chat_id)
+        channels = get_required_channels()
+    except Exception:
+        logger.exception("Kanalni o'chirishda xato")
+        await query.answer("Xato yuz berdi.", show_alert=True)
+        return
+    _sub_cache.clear()
+    await query.answer("🗑 Kanal o'chirildi.")
+    text, markup = _channels_view(channels)
+    try:
+        await query.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    except Exception:
+        pass
+
+
+async def ch_add_start(update, context):
+    if update.effective_user.id != ADMIN_ID:
+        if update.callback_query:
+            await update.callback_query.answer()
+        return ConversationHandler.END
+    if update.callback_query:
+        await update.callback_query.answer()
+        target = update.callback_query.message
+    else:
+        target = update.message
+    await target.reply_text(
+        "➕ <b>Kanal qo'shish</b>\n\n"
+        "1. Botni kanalga <b>admin</b> qiling.\n"
+        "2. Keyin quyidagilardan birini yuboring:\n"
+        "• kanal username'i — <code>@kanalim</code>\n"
+        "• kanal ID'si — <code>-1001234567890</code>\n"
+        "• yoki kanaldan istalgan postni shu yerga forward qiling (yopiq kanal uchun)\n\n"
+        "❌ Bekor qilish uchun /cancel",
+        reply_markup=get_bc_cancel_keyboard(),
+        parse_mode="HTML",
+    )
+    return CH_ADD
+
+
+async def ch_add_receive(update, context):
+    msg = update.message
+    ref = None
+
+    origin = getattr(msg, "forward_origin", None)
+    origin_chat = getattr(origin, "chat", None) if origin is not None else None
+    if origin_chat is not None:
+        ref = origin_chat.id
+    elif msg.text:
+        value = msg.text.strip()
+        if value == "❌ Bekor qilish":
+            await msg.reply_text("❌ Bekor qilindi.", reply_markup=get_admin_menu_keyboard())
+            return ConversationHandler.END
+        if "t.me/+" in value or "joinchat" in value:
+            await msg.reply_text(
+                "Yopiq kanal havolasidan kanalni aniqlab bo'lmaydi.\n"
+                "Kanaldan biror postni forward qiling yoki ID'sini (-100...) yuboring."
+            )
+            return CH_ADD
+        if "t.me/" in value:
+            value = "@" + value.rstrip("/").rsplit("/", 1)[-1]
+        if value.lstrip("-").isdigit():
+            ref = int(value)
+        elif value.startswith("@") and len(value) > 1:
+            ref = value
+
+    if ref is None:
+        await msg.reply_text(
+            "⚠️ Kanalni aniqlab bo'lmadi.\n"
+            "@username, -100... ID yuboring yoki kanaldan post forward qiling."
+        )
+        return CH_ADD
+
+    try:
+        chat = await context.bot.get_chat(ref)
+        me = await context.bot.get_chat_member(chat.id, context.bot.id)
+    except Exception as exc:
+        await msg.reply_text(
+            f"⚠️ Kanal topilmadi yoki bot kanalga qo'shilmagan.\n({exc})\n\n"
+            "Botni kanalga admin qilib, qayta yuboring yoki /cancel bosing."
+        )
+        return CH_ADD
+
+    if str(me.status) not in ("administrator", "creator"):
+        await msg.reply_text("⚠️ Bot bu kanalda admin emas. Avval botni admin qiling, keyin qayta yuboring.")
+        return CH_ADD
+
+    link = f"https://t.me/{chat.username}" if chat.username else getattr(chat, "invite_link", None)
+    if not link:
+        try:
+            link = await context.bot.export_chat_invite_link(chat.id)
+        except Exception:
+            await msg.reply_text(
+                "⚠️ Kanal uchun taklif havolasini olib bo'lmadi.\n"
+                "Botga «Foydalanuvchilarni taklif qilish» huquqini bering va qayta yuboring."
+            )
+            return CH_ADD
+
+    try:
+        save_required_channel({
+            "chat_id": chat.id,
+            "title": chat.title or "",
+            "username": chat.username or "",
+            "link": link,
+        })
+        channels = get_required_channels()
+    except Exception:
+        logger.exception("Kanalni saqlashda xato")
+        await reply_service_unavailable(update)
+        return ConversationHandler.END
+
+    _sub_cache.clear()
+    await msg.reply_text(f"✅ «{chat.title}» kanali qo'shildi.", reply_markup=get_admin_menu_keyboard())
+    text, markup = _channels_view(channels)
+    await msg.reply_text(text, reply_markup=markup, parse_mode="HTML")
+    return ConversationHandler.END
+
+
 # ===================== ASOSIY MESSAGE HANDLER =====================
 
 async def handle_message(update, context):
@@ -2526,7 +2987,12 @@ async def handle_message(update, context):
             await handle_profil(update, context)
         elif "qidirish" in tl:
             context.user_data["awaiting_search"] = True
-            await update.message.reply_text("🔍 Kino nomini yozing:")
+            if is_beta_user(user_id):
+                await update.message.reply_text(
+                    "🔍 Kino nomini yozing:\n\n<i>Masalan: Avatar</i>", parse_mode="HTML"
+                )
+            else:
+                await update.message.reply_text("🔍 Kino nomini yozing:")
         elif "yangi filmlar" in tl:
             await handle_yangi_filmlar(update, context)
         elif "aloqa" in tl:
@@ -2536,59 +3002,25 @@ async def handle_message(update, context):
         elif "reklama" in tl:
             await handle_reklama(update, context)
         else:
-            await update.message.reply_text("Kino kodini yozing.", reply_markup=ReplyKeyboardRemove())
+            if is_beta_user(user_id):
+                menu = get_admin_menu_keyboard() if user_id == ADMIN_ID else get_user_menu_keyboard(beta=True)
+                await update.message.reply_text(
+                    "🤔 Tushunmadim.\n\n"
+                    "Kino kodini yuboring (masalan: <code>125</code>) yoki pastdagi menyudan foydalaning.",
+                    reply_markup=menu,
+                    parse_mode="HTML",
+                )
+            else:
+                await update.message.reply_text("Kino kodini yozing.", reply_markup=ReplyKeyboardRemove())
         return
 
     code = text
-    try:
-        folder_data = get_folder_by_code(code)
-    except Exception:
-        logger.exception("Kino jildini qidirishda xato yuz berdi")
-        await reply_service_unavailable(update)
+    missing = await get_unsubscribed_channels(context.bot, user_id)
+    if missing:
+        await send_subscription_prompt(update.message, missing, code, kind="c")
         return
 
-    if folder_data is not None:
-        try:
-            folder_movies = get_movies_for_folder(folder_data["name"])
-        except Exception:
-            logger.exception("Jilddagi kinolarni olishda xato yuz berdi")
-            await reply_service_unavailable(update)
-            return
-        if folder_movies:
-            await send_folder_parts_prompt(update.message, folder_data, folder_movies)
-            return
-
-    try:
-        series_data = get_series_range_by_code(code)
-    except Exception:
-        logger.exception("Kinoni qidirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return
-
-    if series_data is not None:
-        try:
-            movies = get_movies_in_range(series_data["start_code_num"], series_data["end_code_num"])
-        except Exception:
-            logger.exception("Qismlar guruhidagi kinolarni olishda xato yuz berdi")
-            await reply_service_unavailable(update)
-            return
-        if movies:
-            await send_series_parts_prompt(update.message, series_data, movies)
-            return
-
-    try:
-        data = get_movie(code)
-    except Exception:
-        logger.exception("Kinoni qidirishda xato yuz berdi")
-        await reply_service_unavailable(update)
-        return
-
-    if not data:
-        await update.message.reply_text(f"❌ {code} kodli kino topilmadi.")
-        return
-
-    increment_view_count(code)
-    await send_movie_to_chat(update.message, code, data, user_id=user_id)
+    await deliver_code(update, update.message, code, user_id)
 
 
 # ===================== BUILD APPLICATION =====================
@@ -2678,8 +3110,27 @@ def build_application():
         allow_reentry=True,
     )
 
+    # Majburiy obuna: kanal qo'shish conversation
+    channel_conv = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(ch_add_start, pattern="^ch_add$"),
+            CommandHandler("kanal_qosh", ch_add_start),
+        ],
+        states={
+            CH_ADD: [
+                MessageHandler(
+                    filters.User(ADMIN_ID) & ((filters.TEXT & ~filters.COMMAND) | filters.FORWARDED),
+                    ch_add_receive,
+                ),
+            ],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+        allow_reentry=True,
+    )
+
     # Commandlar
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("kanallar", admin_channels))
     app.add_handler(CommandHandler("delete", delete_movie))
     app.add_handler(CommandHandler("foydalanuvchi", show_user_count))
     app.add_handler(CommandHandler("seriallist", list_series_ranges))
@@ -2690,16 +3141,22 @@ def build_application():
     app.add_handler(CommandHandler("ochirish", admin_delete_menu))
 
     # Conversation handlerlar
+    # broadcast_conv birinchi turadi: aks holda ommaviy xabar uchun yuborilgan
+    # video/GIF'ni kino qo'shish suhbati (conv) ilib oladi.
+    # channel_conv eng oldinda: kanaldan forward qilingan video kino qo'shishga ketib qolmasin
+    app.add_handler(channel_conv)
+    app.add_handler(broadcast_conv)
     app.add_handler(conv)
     app.add_handler(edit_conv)
     app.add_handler(jild_conv)
-    app.add_handler(broadcast_conv)
 
     # Callback handlerlar
     app.add_handler(CallbackQueryHandler(handle_series_part_callback, pattern=f"^{SERIES_CALLBACK_PREFIX}"))
     app.add_handler(CallbackQueryHandler(handle_favorite_callback, pattern="^fav:"))
     app.add_handler(CallbackQueryHandler(admin_broadcast_stop_callback, pattern="^stop_broadcast$"))
     app.add_handler(CallbackQueryHandler(admin_delete_bc_callback, pattern="^del_bc:"))
+    app.add_handler(CallbackQueryHandler(handle_sub_check_callback, pattern="^sub_check:"))
+    app.add_handler(CallbackQueryHandler(admin_channel_delete_callback, pattern="^ch_del:"))
 
     # Oxirgi handlerlar
     app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
