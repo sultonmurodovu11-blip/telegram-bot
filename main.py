@@ -23,16 +23,6 @@ INSTAGRAM_CHANNEL_URL = os.environ.get("INSTAGRAM_CHANNEL_URL", "").strip() or D
 VERIFICATION_BOT_URL = os.environ.get("VERIFICATION_BOT_URL", "https://t.me/gram_prbot?start=6102256074").strip()
 VERIFICATION_WAIT_SECONDS = 15
 
-# ===================== YANGI FUNKSIYALAR SINOVI =====================
-# Yangi o'zgarishlarni faqat shu ID'lar ko'radi.
-# Bir nechta odam qo'shish mumkin: {6102256074, 123456789}
-# HAMMA UCHUN YOQISH: raqamni o'chiring, shunday qolsin ->  BETA_USER_IDS = {}
-BETA_USER_IDS = {}
-
-
-def is_beta_user(user_id):
-    return not BETA_USER_IDS or user_id in BETA_USER_IDS
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s:%(name)s:%(message)s",
@@ -593,34 +583,18 @@ def get_movie_reply_markup(code, user_id=None):
         fav_text = "❤️ Sevimlilardan chiqarish" if in_fav else "🤍 Sevimlilarga qo'shish"
         rows.append([InlineKeyboardButton(fav_text, callback_data=f"fav:{code}")])
     if INSTAGRAM_CHANNEL_URL:
-        if user_id is not None and is_beta_user(user_id):
-            insta_text = "📲 Boshqa kino kodlari"
-        else:
-            insta_text = "Qolgan kino kodlarini ko'rish uchun bosing"
-        rows.append([InlineKeyboardButton(insta_text, url=INSTAGRAM_CHANNEL_URL)])
+        rows.append([InlineKeyboardButton("📲 Boshqa kino kodlari", url=INSTAGRAM_CHANNEL_URL)])
     if not rows:
         return None
     return InlineKeyboardMarkup(rows)
 
-
-def build_movie_caption(code, data):
-    return (
-        f"🎬 {data.get('nom', '-')}\n"
-        f"🎥 Sifat: {data.get('sifat', '-')}\n"
-        f"🌐 Til: {data.get('til', '-')}\n"
-        f"⏱️ Davomiylik: {data.get('vaqt', '-')}\n"
-        f"🆔 Kod: {code}"
-    )
-
-
-# ===================== YANGI DIZAYN (faqat BETA_USER_IDS uchun) =====================
 
 def esc(value):
     """Foydalanuvchi/baza matnini HTML xabar ichida xavfsiz ko'rsatish."""
     return html.escape(str(value if value is not None else "-"))
 
 
-def build_movie_caption_v2(code, data):
+def build_movie_caption(code, data):
     return (
         f"🎬 <b>{esc(data.get('nom', '-'))}</b>\n\n"
         f"🎥 Sifat: {esc(data.get('sifat', '-'))}\n"
@@ -645,7 +619,7 @@ def build_movie_list_keyboard(movies, limit=50):
     return InlineKeyboardMarkup(rows)
 
 
-def movie_not_found_text_v2(code):
+def movie_not_found_text(code):
     return (
         f"😕 <b>{esc(code)}</b> kodli kino topilmadi.\n\n"
         "Kodni tekshirib qayta yuboring yoki 🔍 <b>Kino qidirish</b> orqali nomini yozing."
@@ -691,57 +665,36 @@ def get_folder_parts_keyboard(movies):
 
 
 async def send_movie_to_chat(target_message, code, data, user_id=None):
-    if user_id is not None and is_beta_user(user_id):
-        caption = build_movie_caption_v2(code, data)
-        parse_mode = "HTML"
-    else:
-        caption = build_movie_caption(code, data)
-        parse_mode = None
+    caption = build_movie_caption(code, data)
     reply_markup = get_movie_reply_markup(code, user_id=user_id)
     file_id = data["file_id"]
     if data["type"] == "video":
         await target_message.reply_video(
-            video=file_id, caption=caption, reply_markup=reply_markup, parse_mode=parse_mode
+            video=file_id, caption=caption, reply_markup=reply_markup, parse_mode="HTML"
         )
     else:
         await target_message.reply_document(
-            document=file_id, caption=caption, reply_markup=reply_markup, parse_mode=parse_mode
+            document=file_id, caption=caption, reply_markup=reply_markup, parse_mode="HTML"
         )
 
 
-async def send_series_parts_prompt(target_message, series_data, movies, beta=False):
-    if beta:
-        await target_message.reply_text(
-            f"🎞 <b>{esc(series_data['title'])}</b>\n"
-            f"📚 {len(movies)} ta qism  ·  kodlar {series_data['start_code_num']}–{series_data['end_code_num']}\n\n"
-            "Qismni tanlang 👇",
-            reply_markup=get_series_parts_keyboard(series_data, movies),
-            parse_mode="HTML",
-        )
-        return
+async def send_series_parts_prompt(target_message, series_data, movies):
     await target_message.reply_text(
-        f"🎞️ {series_data['title']}\n"
-        f"🧾 Kodlar oralig'i: {series_data['start_code_num']} - {series_data['end_code_num']}\n"
-        "Kerakli qismni tanlang:",
+        f"🎞 <b>{esc(series_data['title'])}</b>\n"
+        f"📚 {len(movies)} ta qism  ·  kodlar {series_data['start_code_num']}–{series_data['end_code_num']}\n\n"
+        "Qismni tanlang 👇",
         reply_markup=get_series_parts_keyboard(series_data, movies),
+        parse_mode="HTML",
     )
 
 
-async def send_folder_parts_prompt(target_message, folder_data, movies, beta=False):
-    if beta:
-        await target_message.reply_text(
-            f"🎞 <b>{esc(folder_data['name'])}</b>\n"
-            f"📚 {len(movies)} ta qism\n\n"
-            "Qismni tanlang 👇",
-            reply_markup=get_folder_parts_keyboard(movies),
-            parse_mode="HTML",
-        )
-        return
+async def send_folder_parts_prompt(target_message, folder_data, movies):
     await target_message.reply_text(
-        f"🎞️ {folder_data['name']}\n"
-        f"📚 Qismlar soni: {len(movies)}\n"
-        "Kerakli qismni tanlang:",
+        f"🎞 <b>{esc(folder_data['name'])}</b>\n"
+        f"📚 {len(movies)} ta qism\n\n"
+        "Qismni tanlang 👇",
         reply_markup=get_folder_parts_keyboard(movies),
+        parse_mode="HTML",
     )
 
 
@@ -856,7 +809,7 @@ def get_kod_suggestion_keyboard(next_code):
     )
 
 
-def get_user_menu_keyboard(beta=False):
+def get_user_menu_keyboard():
     return ReplyKeyboardMarkup(
         [
             ["🔍 Kino qidirish", "🎬 Yangi filmlar"],
@@ -865,7 +818,7 @@ def get_user_menu_keyboard(beta=False):
         ],
         resize_keyboard=True,
         one_time_keyboard=False,
-        input_field_placeholder="Kino kodini yozing..." if beta else None,
+        input_field_placeholder="Kino kodini yozing...",
     )
 
 
@@ -1006,24 +959,16 @@ async def start(update, context):
         )
         return
 
-    if is_beta_user(user_id):
-        first_name = update.message.from_user.first_name or "do'stim"
-        await update.message.reply_text(
-            f"🎬 <b>Movie HD</b> botiga xush kelibsiz, {esc(first_name)}!\n\n"
-            "Kino olish juda oson:\n"
-            "1️⃣ Kino kodini yuboring — masalan <code>125</code>\n"
-            "2️⃣ Yoki 🔍 <b>Kino qidirish</b> orqali nomini yozing\n\n"
-            f"📲 Yangi kodlar: <a href=\"{esc(INSTAGRAM_CHANNEL_URL)}\">Instagram sahifamiz</a>",
-            reply_markup=get_user_menu_keyboard(beta=True),
-            parse_mode="HTML",
-            disable_web_page_preview=True,
-        )
-        return
-
+    first_name = update.message.from_user.first_name or "do'stim"
     await update.message.reply_text(
-        "🎬 Salom! Movie HD botiga xush kelibsiz!\n\n"
-        "✅ Kino kodini yuboring va filmni oling!",
+        f"🎬 <b>Movie HD</b> botiga xush kelibsiz, {esc(first_name)}!\n\n"
+        "Kino olish juda oson:\n"
+        "1️⃣ Kino kodini yuboring — masalan <code>125</code>\n"
+        "2️⃣ Yoki 🔍 <b>Kino qidirish</b> orqali nomini yozing\n\n"
+        f"📲 Yangi kodlar: <a href=\"{esc(INSTAGRAM_CHANNEL_URL)}\">Instagram sahifamiz</a>",
         reply_markup=get_user_menu_keyboard(),
+        parse_mode="HTML",
+        disable_web_page_preview=True,
     )
 
 
@@ -2412,28 +2357,19 @@ async def show_favorites(update, context):
 
     code_to_nom = {m["code"]: m.get("nom", "-") for m in movies_info}
 
-    if is_beta_user(user_id):
-        fav_movies = [{"code": c, "nom": code_to_nom[c]} for c in fav_codes if c in code_to_nom]
-        if not fav_movies:
-            await update.message.reply_text(
-                "❤️ Sevimlilar ro'yxatingiz hali bo'sh.\n\n"
-                "Kino ostidagi 🤍 tugmasini bosib qo'shing."
-            )
-            return
-        extra = f"\n<i>Birinchi 50 tasi ko'rsatildi.</i>" if len(fav_movies) > 50 else ""
+    fav_movies = [{"code": c, "nom": code_to_nom[c]} for c in fav_codes if c in code_to_nom]
+    if not fav_movies:
         await update.message.reply_text(
-            f"❤️ <b>Sevimlilar</b> — {len(fav_movies)} ta kino{extra}\n\nKinoni tanlang 👇",
-            reply_markup=build_movie_list_keyboard(fav_movies),
-            parse_mode="HTML",
+            "❤️ Sevimlilar ro'yxatingiz hali bo'sh.\n\n"
+            "Kino ostidagi 🤍 tugmasini bosib qo'shing."
         )
         return
-
-    lines = [f"❤️ Sevimli kinolaringiz ({len(fav_codes)} ta):\n"]
-    for i, code in enumerate(fav_codes, start=1):
-        nom = code_to_nom.get(code, "Noma'lum")
-        lines.append(f"{i}. {nom}  |  Kod: {code}")
-    lines.append("\nKino olish uchun kodini yuboring.")
-    await update.message.reply_text("\n".join(lines))
+    extra = f"\n<i>Birinchi 50 tasi ko'rsatildi.</i>" if len(fav_movies) > 50 else ""
+    await update.message.reply_text(
+        f"❤️ <b>Sevimlilar</b> — {len(fav_movies)} ta kino{extra}\n\nKinoni tanlang 👇",
+        reply_markup=build_movie_list_keyboard(fav_movies),
+        parse_mode="HTML",
+    )
 
 
 # ===================== USER MENU HANDLERS =====================
@@ -2462,25 +2398,15 @@ async def handle_profil(update, context):
 
     username = f"@{user.username}" if user.username else "Yo'q"
 
-    if is_beta_user(user.id):
-        fav_count = len(get_favorites(user.id))
-        await update.message.reply_text(
-            f"👤 <b>Profil</b>\n\n"
-            f"📛 Ism: {esc(name.strip() or '-')}\n"
-            f"🔗 Username: {esc(username)}\n"
-            f"🆔 ID: <code>{user.id}</code>\n"
-            f"❤️ Sevimlilar: {fav_count} ta\n"
-            f"📅 Botga qo'shilgan: {esc(date_str)}",
-            parse_mode="HTML",
-        )
-        return
-
+    fav_count = len(get_favorites(user.id))
     await update.message.reply_text(
-        f"👤 Profil\n\n"
-        f"Ism: {name}\n"
-        f"Username: {username}\n"
-        f"ID: {user.id}\n"
-        f"Botga kirgan sana: {date_str}"
+        f"👤 <b>Profil</b>\n\n"
+        f"📛 Ism: {esc(name.strip() or '-')}\n"
+        f"🔗 Username: {esc(username)}\n"
+        f"🆔 ID: <code>{user.id}</code>\n"
+        f"❤️ Sevimlilar: {fav_count} ta\n"
+        f"📅 Botga qo'shilgan: {esc(date_str)}",
+        parse_mode="HTML",
     )
 
 
@@ -2495,19 +2421,11 @@ async def handle_yangi_filmlar(update, context):
         await update.message.reply_text("Hali kinolar yo'q.")
         return
 
-    if is_beta_user(update.effective_user.id):
-        await update.message.reply_text(
-            "🆕 <b>Yangi qo'shilgan kinolar</b>\n\nKo'rish uchun kinoni tanlang 👇",
-            reply_markup=build_movie_list_keyboard(movies),
-            parse_mode="HTML",
-        )
-        return
-
-    lines = ["🎬 Oxirgi 10 ta kino:\n"]
-    for i, movie in enumerate(movies, start=1):
-        lines.append(f"{i}. {movie.get('nom', '-')}  |  Kod: {movie.get('code', '-')}")
-    lines.append("\nKino kodini yuboring.")
-    await update.message.reply_text("\n".join(lines))
+    await update.message.reply_text(
+        "🆕 <b>Yangi qo'shilgan kinolar</b>\n\nKo'rish uchun kinoni tanlang 👇",
+        reply_markup=build_movie_list_keyboard(movies),
+        parse_mode="HTML",
+    )
 
 
 async def handle_aloqa(update, context):
@@ -2550,30 +2468,18 @@ async def handle_kino_search(update, context, query):
         await reply_service_unavailable(update)
         return
 
-    if is_beta_user(update.effective_user.id):
-        if not movies:
-            await update.message.reply_text(
-                f"😕 «{esc(query)}» bo'yicha hech narsa topilmadi.\n\n"
-                "Boshqacha yozib ko'ring yoki kino kodini yuboring.",
-                parse_mode="HTML",
-            )
-            return
+    if not movies:
         await update.message.reply_text(
-            f"🔍 «<b>{esc(query)}</b>» bo'yicha {len(movies)} ta natija\n\nKinoni tanlang 👇",
-            reply_markup=build_movie_list_keyboard(movies),
+            f"😕 «{esc(query)}» bo'yicha hech narsa topilmadi.\n\n"
+            "Boshqacha yozib ko'ring yoki kino kodini yuboring.",
             parse_mode="HTML",
         )
         return
-
-    if not movies:
-        await update.message.reply_text(f"❌ '{query}' bo'yicha kino topilmadi.")
-        return
-
-    lines = [f"🔍 '{query}' bo'yicha natijalar ({len(movies)} ta):\n"]
-    for movie in movies:
-        lines.append(f"• {movie.get('nom', '-')}  |  Kod: {movie.get('code', '-')}")
-    lines.append("\nKino kodini yuboring.")
-    await update.message.reply_text("\n".join(lines))
+    await update.message.reply_text(
+        f"🔍 «<b>{esc(query)}</b>» bo'yicha {len(movies)} ta natija\n\nKinoni tanlang 👇",
+        reply_markup=build_movie_list_keyboard(movies),
+        parse_mode="HTML",
+    )
 
 
 # ===================== KO'RILISH SONI =====================
@@ -2647,7 +2553,6 @@ async def admin_top_movies(update, context):
 
 
 # ===================== MAJBURIY OBUNA =====================
-# Hozircha faqat is_beta_user() bo'lgan foydalanuvchilar uchun ishlaydi.
 # Bot har bir kanalda ADMIN bo'lishi shart — aks holda a'zolikni tekshira olmaydi.
 
 SUB_OK_STATUSES = {"creator", "administrator", "member"}
@@ -2657,8 +2562,6 @@ _sub_cache = {}  # {user_id: oxirgi muvaffaqiyatli tekshiruv vaqti}
 
 async def get_unsubscribed_channels(bot, user_id):
     """Foydalanuvchi obuna bo'lmagan majburiy kanallar ro'yxati."""
-    if not is_beta_user(user_id):
-        return []
     checked_at = _sub_cache.get(user_id)
     if checked_at and time.time() - checked_at < SUB_CACHE_SECONDS:
         return []
@@ -2718,10 +2621,7 @@ async def deliver_movie(update, target_message, code, user_id):
         return
 
     if not data:
-        if is_beta_user(user_id):
-            await target_message.reply_text(movie_not_found_text_v2(code), parse_mode="HTML")
-        else:
-            await target_message.reply_text(f"❌ {code} kodli kino topilmadi.")
+        await target_message.reply_text(movie_not_found_text(code), parse_mode="HTML")
         return
 
     increment_view_count(code)
@@ -2730,7 +2630,6 @@ async def deliver_movie(update, target_message, code, user_id):
 
 async def deliver_code(update, target_message, code, user_id):
     """Foydalanuvchi yozgan kod: jild -> serial -> oddiy kino tartibida qidiriladi."""
-    beta = is_beta_user(user_id)
     try:
         folder_data = get_folder_by_code(code)
     except Exception:
@@ -2746,7 +2645,7 @@ async def deliver_code(update, target_message, code, user_id):
             await reply_service_unavailable(update)
             return
         if folder_movies:
-            await send_folder_parts_prompt(target_message, folder_data, folder_movies, beta=beta)
+            await send_folder_parts_prompt(target_message, folder_data, folder_movies)
             return
 
     try:
@@ -2764,7 +2663,7 @@ async def deliver_code(update, target_message, code, user_id):
             await reply_service_unavailable(update)
             return
         if movies:
-            await send_series_parts_prompt(target_message, series_data, movies, beta=beta)
+            await send_series_parts_prompt(target_message, series_data, movies)
             return
 
     await deliver_movie(update, target_message, code, user_id)
@@ -2817,8 +2716,6 @@ def _channels_view(channels):
         lines.append("\nO'chirish uchun ❌ tugmasini bosing.")
     else:
         lines.append("\nHali kanal qo'shilmagan.")
-    if BETA_USER_IDS:
-        lines.append("\nℹ️ Hozircha tekshiruv faqat BETA_USER_IDS dagi foydalanuvchilarga ishlaydi.")
 
     rows = [
         [InlineKeyboardButton(
@@ -2987,12 +2884,9 @@ async def handle_message(update, context):
             await handle_profil(update, context)
         elif "qidirish" in tl:
             context.user_data["awaiting_search"] = True
-            if is_beta_user(user_id):
-                await update.message.reply_text(
-                    "🔍 Kino nomini yozing:\n\n<i>Masalan: Avatar</i>", parse_mode="HTML"
-                )
-            else:
-                await update.message.reply_text("🔍 Kino nomini yozing:")
+            await update.message.reply_text(
+                "🔍 Kino nomini yozing:\n\n<i>Masalan: Avatar</i>", parse_mode="HTML"
+            )
         elif "yangi filmlar" in tl:
             await handle_yangi_filmlar(update, context)
         elif "aloqa" in tl:
@@ -3002,16 +2896,13 @@ async def handle_message(update, context):
         elif "reklama" in tl:
             await handle_reklama(update, context)
         else:
-            if is_beta_user(user_id):
-                menu = get_admin_menu_keyboard() if user_id == ADMIN_ID else get_user_menu_keyboard(beta=True)
-                await update.message.reply_text(
-                    "🤔 Tushunmadim.\n\n"
-                    "Kino kodini yuboring (masalan: <code>125</code>) yoki pastdagi menyudan foydalaning.",
-                    reply_markup=menu,
-                    parse_mode="HTML",
-                )
-            else:
-                await update.message.reply_text("Kino kodini yozing.", reply_markup=ReplyKeyboardRemove())
+            menu = get_admin_menu_keyboard() if user_id == ADMIN_ID else get_user_menu_keyboard()
+            await update.message.reply_text(
+                "🤔 Tushunmadim.\n\n"
+                "Kino kodini yuboring (masalan: <code>125</code>) yoki pastdagi menyudan foydalaning.",
+                reply_markup=menu,
+                parse_mode="HTML",
+            )
         return
 
     code = text
