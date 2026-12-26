@@ -958,8 +958,40 @@ CH_ADD = 22
 DEL_KOD = 23
 
 
+def _instance_name():
+    import socket
+    return os.environ.get("RENDER_INSTANCE_ID") or socket.gethostname()
+
+
 async def log_error(update: object, context):
     logger.exception("Telegram handler error", exc_info=context.error)
+    # Admin bosgan tugmada xato bo'lsa — xatoni to'g'ridan-to'g'ri Telegram'da ko'rsatamiz
+    try:
+        user = getattr(update, "effective_user", None)
+        chat = getattr(update, "effective_chat", None)
+        if user is not None and chat is not None and user.id in ADMIN_IDS:
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=(
+                    f"⚠️ Xato yuz berdi ({_instance_name()}):\n"
+                    f"{type(context.error).__name__}: {str(context.error)[:500]}"
+                ),
+            )
+    except Exception:
+        logger.exception("Xato haqidagi xabarni yuborib bo'lmadi")
+
+
+async def log_incoming_update(update, context):
+    """Har bir kelgan xabar Render loglarida ko'rinadi (qaysi nusxaga tushgani bilan)."""
+    user = update.effective_user
+    msg = update.effective_message
+    logger.info(
+        "Update keldi [%s]: user=%s text=%r callback=%r",
+        _instance_name(),
+        user.id if user else None,
+        msg.text if msg is not None else None,
+        update.callback_query.data if update.callback_query else None,
+    )
 
 
 async def reply_service_unavailable(update):
@@ -3037,6 +3069,11 @@ def build_application():
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_error_handler(log_error)
+    telegram_module = importlib.import_module("telegram")
+    app.add_handler(
+        importlib.import_module("telegram.ext").TypeHandler(telegram_module.Update, log_incoming_update),
+        group=-1,
+    )
 
     admin_filter = filters.User(user_id=ADMIN_IDS)
     # Suhbat ichidagi matn: menyu tugmalari bu yerga tushmaydi (ular o'z handleriga ketadi)
